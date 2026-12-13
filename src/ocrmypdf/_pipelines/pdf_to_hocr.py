@@ -4,12 +4,11 @@
 
 """Implements the concurrent and page synchronous parts of the pipeline."""
 
-
 from __future__ import annotations
 
-import argparse
 import logging
 import logging.handlers
+import os
 import shutil
 from functools import partial
 
@@ -17,24 +16,24 @@ import PIL
 
 from ocrmypdf._concurrent import Executor
 from ocrmypdf._jobcontext import PageContext, PdfContext
+from ocrmypdf._options import OcrOptions
 from ocrmypdf._pipeline import (
-    get_pdfinfo,
     is_ocr_required,
     ocr_engine_hocr,
+    prepare_raster_source,
     validate_pdfinfo_options,
 )
 from ocrmypdf._pipelines._common import (
     HOCRResult,
+    do_get_pdfinfo,
     manage_work_folder,
     process_page,
     set_thread_pageno,
     setup_pipeline,
     worker_init,
 )
-from ocrmypdf._plugin_manager import OcrmypdfPluginManager
-from ocrmypdf._validation import (
-    set_lossless_reconstruction,
-)
+from ocrmypdf._plugin_manager import OcrmypdfPluginManager, plugin_lock
+from ocrmypdf.helpers import available_cpu_count
 
 log = logging.getLogger(__name__)
 
@@ -46,16 +45,14 @@ def _exec_page_hocr_sync(page_context: PageContext) -> HOCRResult:
     if not is_ocr_required(page_context):
         return HOCRResult(pageno=page_context.pageno)
 
-    ocr_image_out, pdf_page_from_image_out, orientation_correction = process_page(
-        page_context
-    )
-    hocr_out, _ = ocr_engine_hocr(ocr_image_out, page_context)
+    images = process_page(page_context)
+    engine_output = ocr_engine_hocr(images.ocr_image, page_context)
 
     result = HOCRResult(
         pageno=page_context.pageno,
-        pdf_page_from_image=pdf_page_from_image_out,
-        hocr=hocr_out,
-        orientation_correction=orientation_correction,
+        pdf_page_from_image=images.pdf_page_from_image,
+        hocr=engine_output.ocr,
+        orientation_correction=images.orientation_correction,
     )
     page_context.get_path('hocr.json').write_text(result.to_json())
     return result
@@ -65,9 +62,10 @@ def exec_pdf_to_hocr(context: PdfContext, executor: Executor) -> None:
     """Execute the OCR pipeline concurrently and output hOCR."""
     # Run exec_page_sync on every page
     options = context.options
-    max_workers = min(len(context.pdfinfo), options.jobs)
+    jobs = options.jobs or available_cpu_count()
+    max_workers = min(len(context.pdfinfo), jobs)
     if max_workers > 1:
-        log.info("Start processing %d pages concurrently", max_workers)
+        log.info("Starting processing with %d workers concurrently", max_workers)
 
     executor(
         use_threads=options.use_threads,
@@ -86,31 +84,31 @@ def exec_pdf_to_hocr(context: PdfContext, executor: Executor) -> None:
 
 
 def run_hocr_pipeline(
-    options: argparse.Namespace,
+    options: OcrOptions,
     *,
     plugin_manager: OcrmypdfPluginManager,
 ) -> None:
     """Run pipeline to output hOCR."""
-    with manage_work_folder(
-        work_folder=options.output_folder, retain=True, print_location=False
-    ) as work_folder:
+    if options.output_folder is None:
+        raise ValueError("output_folder must be specified for hOCR pipeline")
+    # This pipeline is only reachable via the _pdf_to_hocr() API, which
+    # declares input_pdf: Path - streams and raw bytes paths are not supported.
+    assert isinstance(options.input_file, str | os.PathLike)
+    with (
+        # See the note in _pipelines/ocr.py; this guards the same global state.
+        plugin_lock.shared(),
+        manage_work_folder(
+            work_folder=options.output_folder, retain=True, print_location=False
+        ) as work_folder,
+    ):
         executor = setup_pipeline(options, plugin_manager)
-        shutil.copy2(options.input_file, work_folder / 'origin.pdf')
+        origin_pdf = work_folder / 'origin.pdf'
+        shutil.copy2(options.input_file, origin_pdf)
 
         # Gather pdfinfo and create context
-        pdfinfo = get_pdfinfo(
-            options.input_file,
-            executor=executor,
-            detailed_analysis=options.redo_ocr,
-            progbar=options.progress_bar,
-            max_workers=options.jobs,
-            use_threads=options.use_threads,
-            check_pages=options.pages,
-        )
-        context = PdfContext(
-            options, work_folder, options.input_file, pdfinfo, plugin_manager
-        )
+        pdfinfo = do_get_pdfinfo(origin_pdf, executor, options)
+        context = PdfContext(options, work_folder, origin_pdf, pdfinfo, plugin_manager)
         # Validate options are okay for this pdf
-        set_lossless_reconstruction(options)
         validate_pdfinfo_options(context)
+        prepare_raster_source(context)
         exec_pdf_to_hocr(context, executor)

@@ -3,16 +3,28 @@
 
 from __future__ import annotations
 
+import logging
+import warnings
+import zlib
 from unittest.mock import Mock
 
+import pikepdf
 import pytest
 from PIL import Image
 from reportlab.lib.units import inch
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 
-from ocrmypdf import _pipeline, pdfinfo
+from ocrmypdf import _metadata, _pipeline, pdfinfo
+from ocrmypdf._options import OcrOptions
+from ocrmypdf._pipeline import _select_raster_device
 from ocrmypdf.helpers import Resolution
+from ocrmypdf.pdfinfo import Encoding
+from ocrmypdf.pluginspec import GhostscriptRasterDevice
+
+warnings.filterwarnings(
+    "ignore", category=DeprecationWarning, module="reportlab.lib.rl_safe_eval"
+)
 
 
 @pytest.fixture(scope='session')
@@ -60,6 +72,83 @@ def test_dpi_needed(image, text, vector, result, rgb_image, outdir):
 
     assert _pipeline.get_canvas_square_dpi(ctx) == result
     assert _pipeline.get_page_square_dpi(ctx) == result
+
+
+def test_dpi_invisible_text_layer_uses_image_dpi(outdir):
+    # A scan with an invisible text layer from prior OCR must be rasterized
+    # at the scan's resolution, not upsampled to the vector page resolution.
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(2 * 72, 2 * 72))
+    image = pikepdf.Stream(pdf, bytes([128]) * (300 * 300))
+    image.Type = pikepdf.Name.XObject
+    image.Subtype = pikepdf.Name.Image
+    image.Width, image.Height = 300, 300
+    image.ColorSpace = pikepdf.Name.DeviceGray
+    image.BitsPerComponent = 8
+    font = pikepdf.Dictionary(
+        Type=pikepdf.Name.Font,
+        Subtype=pikepdf.Name.Type1,
+        BaseFont=pikepdf.Name.Helvetica,
+    )
+    page.Resources = pikepdf.Dictionary(
+        XObject=pikepdf.Dictionary(Im0=image), Font=pikepdf.Dictionary(F1=font)
+    )
+    page.Contents = pikepdf.Stream(
+        pdf,
+        b'q 144 0 0 144 0 0 cm /Im0 Do Q BT 3 Tr /F1 12 Tf 10 10 Td (Hello) Tj ET',
+    )
+    pdf.save(outdir / 'invisible.pdf')
+
+    ctx = Mock()
+    ctx.options.oversample = 0
+    ctx.options.is_force_mode = True
+    ctx.pageinfo = pdfinfo.PdfInfo(outdir / 'invisible.pdf')[0]
+    assert ctx.pageinfo.has_text
+
+    assert _pipeline.get_page_square_dpi(ctx) == Resolution(150, 150)
+    assert _pipeline.get_canvas_square_dpi(ctx) == Resolution(150, 150)
+
+
+def _mixed_dpi_page_context(path, patches):
+    """Build a 2x2 inch page from (dpi, x, y, size) image patches, in inches."""
+    c = Canvas(str(path), pagesize=(2 * inch, 2 * inch))
+    for dpi, x, y, size in patches:
+        pixels = round(dpi * size)
+        im = ImageReader(Image.new('L', (pixels, pixels), 128))
+        c.drawImage(im, x * inch, y * inch, width=size * inch, height=size * inch)
+    c.showPage()
+    c.save()
+    ctx = Mock()
+    ctx.options.oversample = 0
+    ctx.pageinfo = pdfinfo.PdfInfo(path)[0]
+    return ctx
+
+
+def test_image_dpi_full_page_high_res_layer(outdir, caplog):
+    # A low resolution background under a high resolution layer that also
+    # covers the whole page (e.g. an MRC scan's text layer) must be rendered
+    # at the high resolution.
+    ctx = _mixed_dpi_page_context(
+        outdir / 'layers.pdf', [(150, 0, 0, 2), (300, 0, 0, 2)]
+    )
+    assert _pipeline.calculate_image_dpi(ctx) == Resolution(300, 300)
+    with caplog.at_level(logging.WARNING):
+        raster_dpi = _pipeline.calculate_raster_dpi(ctx)
+    assert raster_dpi.canvas == Resolution(300, 300)
+    assert 'Weighted average image DPI' not in caplog.text
+
+
+def test_image_dpi_small_high_res_patch(outdir, caplog):
+    # A small high resolution patch should not force the whole page to be
+    # rendered at its resolution.
+    ctx = _mixed_dpi_page_context(
+        outdir / 'patch.pdf', [(150, 0, 0, 2), (600, 0.5, 0.5, 0.2)]
+    )
+    image_dpi = _pipeline.calculate_image_dpi(ctx)
+    assert image_dpi.x < 200
+    with caplog.at_level(logging.WARNING):
+        _pipeline.calculate_raster_dpi(ctx)
+    assert 'Weighted average image DPI' in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -144,4 +233,267 @@ def test_dpi_needed(image, text, vector, result, rgb_image, outdir):
     ),
 )
 def test_enumerate_compress_ranges(name, input, output):
-    assert output == tuple(_pipeline.enumerate_compress_ranges(input))
+    assert output == tuple(
+        ((r.first, r.last), r.item) for r in _pipeline.enumerate_compress_ranges(input)
+    )
+
+
+@pytest.mark.parametrize(
+    'encodings, expected',
+    [
+        # Empty images list returns False
+        ([], False),
+        # Single JPEG returns True
+        ([Encoding.jpeg], True),
+        # Single flate_jpeg returns True
+        ([Encoding.flate_jpeg], True),
+        # Mix of jpeg and flate_jpeg returns True
+        ([Encoding.jpeg, Encoding.flate_jpeg], True),
+        # Non-JPEG encoding returns False
+        ([Encoding.flate], False),
+        # Mix with non-JPEG returns False
+        ([Encoding.jpeg, Encoding.flate], False),
+        ([Encoding.flate_jpeg, Encoding.flate], False),
+    ],
+)
+def test_should_visible_page_image_use_jpg(encodings, expected):
+    """Test that should_visible_page_image_use_jpg correctly handles flate_jpeg."""
+    pageinfo = Mock()
+    pageinfo.images = [Mock(enc=enc) for enc in encodings]
+    assert _pipeline.should_visible_page_image_use_jpg(pageinfo) == expected
+
+
+def _make_image_mask_pdf(path, content_fill: bytes):
+    pdf = pikepdf.Pdf.new()
+    pdf.add_blank_page(page_size=(72, 72))
+    mask = pikepdf.Stream(pdf, bytes([0x7E] * 8))
+    mask.Type = pikepdf.Name.XObject
+    mask.Subtype = pikepdf.Name.Image
+    mask.Width = 8
+    mask.Height = 8
+    mask.ImageMask = True
+    mask.BitsPerComponent = 1
+    name = pdf.pages[0].add_resource(mask, pikepdf.Name.XObject)
+    pdf.pages[0].Contents = pikepdf.Stream(
+        pdf, b"q 72 0 0 72 0 0 cm %s %s Do Q" % (content_fill, bytes(name))
+    )
+    pdf.save(path)
+    return path
+
+
+def test_select_device_gray_mask(tmp_path):
+    p = _make_image_mask_pdf(tmp_path / 'g.pdf', b"0.263 0.263 0.263 rg")
+    pageinfo = pdfinfo.PdfInfo(p)[0]
+    assert _select_raster_device(pageinfo) == GhostscriptRasterDevice.PNGGRAY
+
+
+def test_select_device_color_mask(tmp_path):
+    p = _make_image_mask_pdf(tmp_path / 'c.pdf', b"0.8 0.2 0.2 rg")
+    pageinfo = pdfinfo.PdfInfo(p)[0]
+    assert _select_raster_device(pageinfo) == GhostscriptRasterDevice.PNG16M
+
+
+def test_select_device_black_mask_stays_mono(tmp_path):
+    p = _make_image_mask_pdf(tmp_path / 'b.pdf', b"0 g")
+    pageinfo = pdfinfo.PdfInfo(p)[0]
+    assert _select_raster_device(pageinfo) == GhostscriptRasterDevice.PNGMONOD
+
+
+# should_linearize is duplicated in _pipeline and _metadata; test both copies so
+# they cannot drift apart.
+@pytest.mark.parametrize('module', [_pipeline, _metadata], ids=['pipeline', 'metadata'])
+@pytest.mark.parametrize(
+    'filesize, expected',
+    [(999_999, False), (1_000_000, False), (1_000_001, True)],
+)
+def test_should_linearize_threshold(module, filesize, expected, tmp_path):
+    working_file = tmp_path / 'working.pdf'
+    working_file.write_bytes(b'\0' * filesize)
+    context = Mock()
+    context.options.fast_web_view = 1.0  # megabytes
+    assert module.should_linearize(working_file, context) is expected
+
+
+def test_should_linearize_disabled_by_infinite_threshold(tmp_path):
+    working_file = tmp_path / 'working.pdf'
+    working_file.write_bytes(b'\0' * 5_000_000)
+    context = Mock()
+    context.options.fast_web_view = float('inf')
+    assert _pipeline.should_linearize(working_file, context) is False
+
+
+def test_triage_pdf_warns_image_dpi_ignored(resources, tmp_path, caplog):
+    """--image-dpi is meaningless for PDF input, so triage() says so."""
+    caplog.set_level(logging.WARNING)
+    output_file = tmp_path / 'triaged.pdf'
+    options = Mock()
+    options.image_dpi = 100
+
+    result = _pipeline.triage(
+        'trivial.pdf', resources / 'trivial.pdf', output_file, options
+    )
+
+    assert result == output_file
+    assert output_file.exists()
+    assert '--image-dpi is being ignored' in caplog.text
+
+
+def test_triage_pdf_silent_without_image_dpi(resources, tmp_path, caplog):
+    caplog.set_level(logging.WARNING)
+    output_file = tmp_path / 'triaged.pdf'
+    options = Mock()
+    options.image_dpi = None
+
+    _pipeline.triage('trivial.pdf', resources / 'trivial.pdf', output_file, options)
+
+    assert '--image-dpi' not in caplog.text
+
+
+def _predictor_image_pdf(path, filter_as_array):
+    """A PDF whose image is Flate-compressed with a TIFF predictor."""
+    width, height = 64, 64
+    data = zlib.compress(bytes(range(256)) * (width * height * 3 // 256))
+    filter_ = pikepdf.Name.FlateDecode
+    decodeparms = pikepdf.Dictionary(Predictor=2, Colors=3, Columns=width)
+    if filter_as_array:
+        filter_ = pikepdf.Array([filter_])
+        decodeparms = pikepdf.Array([decodeparms])
+    pdf = pikepdf.new()
+    image = pikepdf.Stream(pdf, data)
+    image.stream_dict = pikepdf.Dictionary(
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=width,
+        Height=height,
+        ColorSpace=pikepdf.Name.DeviceRGB,
+        BitsPerComponent=8,
+        Filter=filter_,
+        DecodeParms=decodeparms,
+    )
+    pdf.add_blank_page(page_size=(width, height))
+    pdf.pages[0].Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=image))
+    pdf.pages[0].Contents = pdf.make_stream(b'q 64 0 0 64 0 0 cm /Im0 Do Q')
+    pdf.save(path, compress_streams=False)
+    return data
+
+
+@pytest.mark.parametrize('filter_as_array', [True, False])
+def test_triage_preserves_flate_predictor(tmp_path, filter_as_array):
+    """Triage must not let qpdf strip a Flate predictor (#1620)."""
+    input_file = tmp_path / 'predictor.pdf'
+    output_file = tmp_path / 'triaged.pdf'
+    data = _predictor_image_pdf(input_file, filter_as_array=filter_as_array)
+    options = Mock()
+    options.image_dpi = None
+
+    _pipeline.triage('predictor.pdf', input_file, output_file, options)
+
+    with pikepdf.open(output_file) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im0
+        assert image.Filter == pikepdf.Name.FlateDecode
+        assert image.DecodeParms.Predictor == 2
+        assert image.read_raw_bytes() == data
+
+
+def test_unwrap_single_filter_arrays():
+    pdf = pikepdf.new()
+    single = pdf.make_stream(b'x', Filter=pikepdf.Array([pikepdf.Name.FlateDecode]))
+    single_dp = pdf.make_stream(
+        b'x',
+        Filter=pikepdf.Array([pikepdf.Name.FlateDecode]),
+        DecodeParms=pikepdf.Array([pikepdf.Dictionary(Predictor=12, Columns=4)]),
+    )
+    null_dp = pdf.make_stream(
+        b'x',
+        Filter=pikepdf.Array([pikepdf.Name.FlateDecode]),
+        DecodeParms=pikepdf.Array([None]),
+    )
+    chain = pdf.make_stream(
+        b'x',
+        Filter=pikepdf.Array([pikepdf.Name.FlateDecode, pikepdf.Name.DCTDecode]),
+    )
+
+    _pipeline.unwrap_single_filter_arrays(pdf)
+
+    assert single.Filter == pikepdf.Name.FlateDecode
+    assert pikepdf.Name.DecodeParms not in single
+    assert single_dp.Filter == pikepdf.Name.FlateDecode
+    assert single_dp.DecodeParms.Predictor == 12
+    assert null_dp.Filter == pikepdf.Name.FlateDecode
+    assert pikepdf.Name.DecodeParms not in null_dp
+    assert isinstance(chain.Filter, pikepdf.Array)
+    assert len(chain.Filter) == 2
+
+
+def _make_vector_only_pdf(path, draw_vector=True):
+    canvas = Canvas(str(path), pagesize=(4 * inch, 4 * inch))
+    if draw_vector:
+        canvas.line(1 * inch, 1 * inch, 3 * inch, 3 * inch)
+    canvas.showPage()
+    canvas.save()
+    return path
+
+
+@pytest.mark.parametrize('mode', ['default', 'skip', 'redo'])
+def test_vector_only_page_sent_for_ocr(mode, tmp_path, caplog):
+    pdf = _make_vector_only_pdf(tmp_path / 'vector.pdf')
+    page_context = Mock()
+    page_context.pageinfo = pdfinfo.PdfInfo(pdf)[0]
+    page_context.options = OcrOptions(
+        input_file=pdf, output_file=tmp_path / 'out.pdf', mode=mode
+    )
+    caplog.set_level(logging.INFO)
+
+    assert _pipeline.is_ocr_required(page_context)
+    assert 'text drawn as vector outlines' in caplog.text
+
+
+def test_blank_page_not_reported_as_vector(tmp_path, caplog):
+    pdf = _make_vector_only_pdf(tmp_path / 'blank.pdf', draw_vector=False)
+    page_context = Mock()
+    page_context.pageinfo = pdfinfo.PdfInfo(pdf)[0]
+    page_context.options = OcrOptions(input_file=pdf, output_file=tmp_path / 'o.pdf')
+    caplog.set_level(logging.INFO)
+
+    assert _pipeline.is_ocr_required(page_context)
+    assert 'vector outlines' not in caplog.text
+
+
+@pytest.mark.parametrize('mode', ['default', 'skip'])
+@pytest.mark.parametrize('preproc', ['deskew', 'clean_final', 'remove_background'])
+def test_vector_only_page_image_preprocessing_is_noop(mode, preproc, tmp_path, caplog):
+    pdf = _make_vector_only_pdf(tmp_path / 'vector.pdf')
+    page_context = Mock()
+    page_context.pageinfo = pdfinfo.PdfInfo(pdf)[0]
+    page_context.options = OcrOptions(
+        input_file=pdf, output_file=tmp_path / 'out.pdf', mode=mode, **{preproc: True}
+    )
+    caplog.set_level(logging.INFO)
+
+    assert _pipeline.is_ocr_required(page_context)
+    assert 'text drawn as vector outlines' in caplog.text
+    assert _pipeline.is_vector_only_page(page_context)
+
+
+def test_vector_only_page_force_mode_not_noop(tmp_path):
+    pdf = _make_vector_only_pdf(tmp_path / 'vector.pdf')
+    page_context = Mock()
+    page_context.pageinfo = pdfinfo.PdfInfo(pdf)[0]
+    page_context.options = OcrOptions(
+        input_file=pdf, output_file=tmp_path / 'out.pdf', mode='force', deskew=True
+    )
+    assert not _pipeline.is_vector_only_page(page_context)
+
+
+def test_blank_page_with_deskew_still_skipped(tmp_path, caplog):
+    pdf = _make_vector_only_pdf(tmp_path / 'blank.pdf', draw_vector=False)
+    page_context = Mock()
+    page_context.pageinfo = pdfinfo.PdfInfo(pdf)[0]
+    page_context.options = OcrOptions(
+        input_file=pdf, output_file=tmp_path / 'o.pdf', deskew=True
+    )
+    caplog.set_level(logging.INFO)
+
+    assert not _pipeline.is_ocr_required(page_context)
+    assert not _pipeline.is_vector_only_page(page_context)
+    assert 'vector content' not in caplog.text

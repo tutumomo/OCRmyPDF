@@ -9,12 +9,21 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
-from shutil import copyfileobj, copystat
-from typing import Any, BinaryIO, TypeVar, cast
+from shutil import copyfileobj
+from tempfile import mkstemp
+from typing import TYPE_CHECKING, BinaryIO, Generic, TypeVar, cast
+
+if TYPE_CHECKING:
+    from pikepdf.pdfa import Report
+
+    from ocrmypdf.hocrtransform import OcrElement
 
 import img2pdf
 import pikepdf
@@ -22,30 +31,125 @@ from PIL import Image, ImageColor, ImageDraw
 
 from ocrmypdf._concurrent import Executor
 from ocrmypdf._exec import unpaper
+from ocrmypdf._forms import refresh_appearances, warn_not_updated
+from ocrmypdf._iotarget import IOKind, IOTarget
 from ocrmypdf._jobcontext import PageContext, PdfContext
-from ocrmypdf._metadata import repair_docinfo_nuls
+from ocrmypdf._metadata import metadata_fixup, repair_docinfo_nuls
+from ocrmypdf._options import OcrOptions, PathOrIO, ProcessingMode, TaggedPdfMode
+from ocrmypdf._pageboxes import log_box_repairs, repair_page_boxes
+from ocrmypdf._stdoutprotect import get_protected_stdout_fd
 from ocrmypdf.exceptions import (
+    ColorConversionNeededError,
     DigitalSignatureError,
     DpiError,
     EncryptedPdfError,
     InputFileError,
+    NonEmbeddedFontsError,
+    PdfaConversionFailedError,
     PriorOcrFoundError,
+    SubprocessOutputError,
     TaggedPDFError,
     UnsupportedImageFormatError,
 )
 from ocrmypdf.helpers import IMG2PDF_KWARGS, Resolution, safe_symlink
-from ocrmypdf.hocrtransform import HocrTransform
-from ocrmypdf.pdfa import generate_pdfa_ps
-from ocrmypdf.pdfinfo import Colorspace, Encoding, PageInfo, PdfInfo
-from ocrmypdf.pluginspec import OrientationConfidence
+from ocrmypdf.imageops import (
+    calculate_downsample,
+    downsample_image,
+    has_decoded_pixels,
+)
+from ocrmypdf.pdfa import (
+    add_simple_font_tounicode,
+    file_claims_pdfa,
+    find_nonembedded_cid_fonts,
+    generate_pdfa_ps,
+    log_prepare_result,
+    output_type_to_flavour,
+    repair_annotations_for_ghostscript,
+    speculative_pdfa_conversion,
+)
+from ocrmypdf.pdfa import (
+    get_pdf_save_settings as get_pdf_save_settings,  # re-exported
+)
+from ocrmypdf.pdfinfo import Colorspace, Encoding, FloatRect, Ink, PageInfo, PdfInfo
+from ocrmypdf.pdfinfo.info import PageResolutionProfile, has_acroform
+from ocrmypdf.pluginspec import GhostscriptRasterDevice, OrientationConfidence
+
+try:
+    from pillow_heif import register_heif_opener
+except ImportError:
+
+    def register_heif_opener(**kwargs) -> None:
+        pass
+
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class RasterDpi:
+    """The resolutions used to rasterize a page."""
+
+    canvas: Resolution
+    """Resolution of the rasterized canvas."""
+
+    page: Resolution
+    """Resolution recorded as the page's own."""
+
+
+@dataclass(frozen=True, slots=True)
+class OcrEngineOutput:
+    """What the OCR engine produced for a page."""
+
+    text: Path
+    """Text sidecar file."""
+
+    ocr: Path | None = None
+    """hOCR file or text-only PDF, depending on the renderer."""
+
+    ocr_tree: OcrElement | None = None
+    """Direct OcrElement tree (when using generate_ocr() API)."""
+
+
+@dataclass(frozen=True, slots=True)
+class FinishedPdf:
+    """The output PDF, with the messages the optimizer produced for it."""
+
+    pdf: Path
+    optimize_messages: Sequence[str]
+
+
+@dataclass(frozen=True, slots=True)
+class FileSizeRatio:
+    """How an output file's size compares to its input."""
+
+    ratio: float
+    """Input size divided by output size."""
+
+    savings: float
+    """Fraction of the input size that was saved."""
+
+
+@dataclass(frozen=True, slots=True)
+class CompressedRange(Generic[T]):
+    """A range of 1-based indices and the element found there.
+
+    If the element is None, the range represents a skipped range of indices.
+    """
+
+    first: int
+    last: int
+    item: T | None
+
+
 log = logging.getLogger(__name__)
 
 VECTOR_PAGE_DPI = 400
 
 
-def triage_image_file(input_file: Path, output_file: Path, options) -> None:
+register_heif_opener()
+
+
+def triage_image_file(input_file: Path, output_file: Path, options: OcrOptions) -> None:
     """Triage the input image file.
 
     If the input file is an image, check its resolution and convert it to PDF.
@@ -66,6 +170,14 @@ def triage_image_file(input_file: Path, output_file: Path, options) -> None:
     except OSError as e:
         # Recover the original filename
         log.error(str(e).replace(str(input_file), str(options.input_file)))
+        if not input_file.exists():
+            log.error("Input file does not exist: %s", input_file)
+        if input_file.is_dir():
+            log.error("Input file is a directory: %s", input_file)
+        if input_file.is_file():
+            log.error("Input file is a file: %s", input_file)
+        if input_file.stat().st_size == 0:
+            log.error("Input file is empty: %s", input_file)
         raise UnsupportedImageFormatError() from e
 
     with im:
@@ -89,8 +201,7 @@ def triage_image_file(input_file: Path, output_file: Path, options) -> None:
 
         if im.mode in ('RGBA', 'LA'):
             raise UnsupportedImageFormatError(
-                "The input image has an alpha channel. Remove the alpha "
-                "channel first."
+                "The input image has an alpha channel. Remove the alpha channel first."
             )
 
         if 'iccprofile' not in im.info:
@@ -108,7 +219,7 @@ def triage_image_file(input_file: Path, output_file: Path, options) -> None:
             layout_fun = img2pdf.get_fixed_dpi_layout_fun(
                 Resolution(options.image_dpi, options.image_dpi)
             )
-        with open(output_file, 'wb') as outf:
+        with output_file.open('wb') as outf:
             img2pdf.convert(
                 os.fspath(input_file),
                 layout_fun=layout_fun,
@@ -127,16 +238,42 @@ def _pdf_guess_version(input_file: Path, search_window=1024) -> str:
 
     Returns empty string if not found, indicating file is probably not PDF.
     """
-    with open(input_file, 'rb') as f:
+    with input_file.open('rb') as f:
         signature = f.read(search_window)
-    m = re.search(br'%PDF-(\d\.\d)', signature)
+    m = re.search(rb'%PDF-(\d\.\d)', signature)
     if m:
         return m.group(1).decode('ascii')
     return ''
 
 
+def unwrap_single_filter_arrays(pdf: pikepdf.Pdf) -> None:
+    """Rewrite ``/Filter [/X]`` as the equivalent ``/Filter /X``.
+
+    When saving with ``compress_streams=True``, qpdf leaves streams already
+    compressed with /FlateDecode untouched, but only recognizes the filter
+    when it is a name. As a one-element array, qpdf decodes and recompresses
+    the stream, discarding any predictor, which can inflate images by 30% or
+    more (#1620).
+    """
+    for obj in pdf.objects:
+        if not isinstance(obj, pikepdf.Stream):
+            continue
+        filter_ = obj.get(pikepdf.Name.Filter)
+        if not isinstance(filter_, pikepdf.Array) or len(filter_) != 1:
+            continue
+        decodeparms = obj.get(pikepdf.Name.DecodeParms)
+        if isinstance(decodeparms, pikepdf.Array):
+            if len(decodeparms) != 1:
+                continue
+            if isinstance(decodeparms[0], pikepdf.Dictionary):
+                obj.DecodeParms = decodeparms[0]
+            else:
+                del obj.DecodeParms
+        obj.Filter = filter_[0]
+
+
 def triage(
-    original_filename: str, input_file: Path, output_file: Path, options
+    original_filename: str, input_file: Path, output_file: Path, options: OcrOptions
 ) -> Path:
     """Triage the input file. We can handle PDFs and images."""
     try:
@@ -146,8 +283,20 @@ def triage(
                     "Argument --image-dpi is being ignored because the "
                     "input file is a PDF, not an image."
                 )
-            # Origin file is a pdf create a symlink with pdf extension
-            safe_symlink(input_file, output_file)
+            try:
+                with pikepdf.open(input_file, conversion_mode='explicit') as pdf:
+                    repairs_by_page = {
+                        n: repairs
+                        for n, page in enumerate(pdf.pages)
+                        if (repairs := repair_page_boxes(page))
+                    }
+                    log_box_repairs(repairs_by_page)
+                    unwrap_single_filter_arrays(pdf)
+                    pdf.save(output_file)
+            except pikepdf.PdfError as e:
+                raise InputFileError() from e
+            except pikepdf.PasswordError as e:
+                raise EncryptedPdfError() from e
             return output_file
     except OSError as e:
         log.debug(f"Temporary file was at: {input_file}")
@@ -201,10 +350,10 @@ def validate_pdfinfo_options(context: PdfContext) -> None:
         else:
             raise DigitalSignatureError()
     if pdfinfo.has_acroform:
-        if options.redo_ocr:
+        if options.mode == ProcessingMode.redo:
             raise InputFileError(
-                "This PDF has a user fillable form. --redo-ocr is not "
-                "currently possible on such files."
+                "This PDF has a user fillable form. --redo-ocr (or --mode redo) "
+                "is not currently possible on such files."
             )
         else:
             log.warning(
@@ -212,28 +361,70 @@ def validate_pdfinfo_options(context: PdfContext) -> None:
                 "Chances are it is a pure digital "
                 "document that does not need OCR."
             )
-            if not options.force_ocr:
+            if not options.is_force_mode:
                 log.info(
-                    "Use the option --force-ocr to produce an image of the "
-                    "form and all filled form fields. The output PDF will be "
-                    "'flattened' and will no longer be fillable."
+                    "Use the option --force-ocr (or --mode force) to produce an "
+                    "image of the form and all filled form fields. The output PDF "
+                    "will be 'flattened' and will no longer be fillable."
                 )
-    if pdfinfo.is_tagged:
-        if options.force_ocr or options.skip_text or options.redo_ocr:
-            log.warning(
-                "This PDF is marked as a Tagged PDF. This often indicates "
-                "that the PDF was generated from an office document and does "
-                "not need OCR. PDF pages processed by OCRmyPDF may not be "
-                "tagged correctly."
-            )
-        else:
+    if pdfinfo.is_tagged or pdfinfo.has_structure_tree:
+        log.warning(
+            "This PDF contains structural markup (it is a Tagged PDF or "
+            "carries a logical structure tree). This often indicates that the "
+            "PDF was generated from an office document or is otherwise born "
+            "digital, and does not need OCR. OCRmyPDF cannot rebuild this "
+            "structure to match new text, so any page it re-OCRs with "
+            "--force-ocr or --redo-ocr will have its structural markup "
+            "discarded."
+        )
+        if (
+            options.tagged_pdf_mode == TaggedPdfMode.default
+            and options.mode == ProcessingMode.default
+        ):
+            log.info("Use --tagged-pdf-mode ignore to ignore Tagged PDFs.")
             raise TaggedPDFError()
-    context.plugin_manager.hook.validate(pdfinfo=pdfinfo, options=options)
+    context.plugin_manager.validate(pdfinfo=pdfinfo, options=options)
+    if options.mode == ProcessingMode.default:
+        # Abort before any page is rasterized or OCR'd, rather than waiting
+        # for a worker to reach the first page with text. is_ocr_required
+        # performs the same check per page.
+        for pageinfo in pdfinfo.pages:
+            if pageinfo is None:
+                continue
+            if options.pages and pageinfo.pageno not in options.pages:
+                continue
+            if pageinfo.has_text:
+                raise PriorOcrFoundError(
+                    f"page {pageinfo.pageno + 1} already has text! - aborting "
+                    "(use --force-ocr or --mode force to force OCR; see also help "
+                    "for --skip-text, --redo-ocr, and --mode)"
+                )
+
+
+def prepare_raster_source(context: PdfContext) -> None:
+    """Ensure that rasterized form fields show their current values.
+
+    PDFium draws fields from their values when a form asks for that, but
+    Ghostscript needs a copy of the file in which they are already drawn.
+    """
+    if context.options.rasterizer != 'ghostscript' or not context.pdfinfo.has_acroform:
+        return
+    with pikepdf.open(context.origin, conversion_mode='explicit') as pdf:
+        result = refresh_appearances(context.origin, pdf)
+        warn_not_updated(result)
+        if result.updated:
+            raster_source = context.get_path('raster_source.pdf')
+            pdf.save(raster_source)
+            context.raster_source = raster_source
 
 
 def _vector_page_dpi(pageinfo: PageInfo) -> int:
-    """Get a DPI to use for vector pages, if the page has vector content."""
-    return VECTOR_PAGE_DPI if pageinfo.has_vector or pageinfo.has_text else 0
+    """Get a DPI to use for pages with vector content or visible text.
+
+    Invisible text, such as a prior OCR layer, does not need to be rasterized
+    legibly, so it does not raise the DPI.
+    """
+    return VECTOR_PAGE_DPI if pageinfo.has_vector or pageinfo.has_visible_text else 0
 
 
 def get_page_square_dpi(
@@ -285,10 +476,32 @@ def get_canvas_square_dpi(
     return Resolution(units, units)
 
 
+def is_vector_only_page(page_context: PageContext) -> bool:
+    """Check if a page is drawn only with vector graphics and will keep its look.
+
+    Such a page has no images or text, which suggests it was produced digitally
+    and any text on it was converted to outlines. Unless OCR is forced, the
+    visible page is preserved and image preprocessing (deskew, clean-final,
+    remove-background) is not applied to it.
+    """
+    pageinfo = page_context.pageinfo
+    return (
+        not page_context.options.is_force_mode
+        and not pageinfo.images
+        and not pageinfo.has_text
+        and pageinfo.has_vector
+    )
+
+
 def is_ocr_required(page_context: PageContext) -> bool:
     """Check if the page needs to be OCR'd."""
     pageinfo = page_context.pageinfo
     options = page_context.options
+
+    if options.mode == ProcessingMode.strip_text:
+        # Strip mode removes the OCR text layer in place; it never rasterizes
+        # or runs OCR. The stripping happens in OcrGrafter.graft_page.
+        return False
 
     ocr_required = True
 
@@ -296,42 +509,38 @@ def is_ocr_required(page_context: PageContext) -> bool:
         log.debug(f"skipped {pageinfo.pageno} as requested by --pages {options.pages}")
         ocr_required = False
     elif pageinfo.has_text:
-        if not options.force_ocr and not (options.skip_text or options.redo_ocr):
+        if options.mode == ProcessingMode.default:
             raise PriorOcrFoundError(
-                "page already has text! - aborting (use --force-ocr to force OCR; "
-                " see also help for the arguments --skip-text and --redo-ocr"
+                "page already has text! - aborting (use --force-ocr or --mode force "
+                "to force OCR; see also help for --skip-text, --redo-ocr, and --mode)"
             )
-        elif options.force_ocr:
+        elif options.is_force_mode:
             log.info("page already has text! - rasterizing text and running OCR anyway")
             ocr_required = True
-        elif options.redo_ocr:
+        elif options.mode == ProcessingMode.redo:
             if pageinfo.has_corrupt_text:
                 log.warning(
                     "some text on this page cannot be mapped to characters: "
-                    "consider using --force-ocr instead"
+                    "consider using --force-ocr (or --mode force) instead"
                 )
             else:
                 log.info("redoing OCR")
             ocr_required = True
-        elif options.skip_text:
+        elif options.mode == ProcessingMode.skip:
             log.info("skipping all processing on this page")
             ocr_required = False
-    elif not pageinfo.images and not options.lossless_reconstruction:
-        # We found a page with no images and no text. That means it may
-        # have vector art that the user wants to OCR. If we determined
-        # lossless reconstruction is not possible then we have to rasterize
-        # the image. So if OCR is being forced, take that to mean YES, go
-        # ahead and rasterize. If not forced, then pretend there's no text
-        # on the page at all so we don't lose anything.
-        # This could be made smarter by explicitly searching for vector art.
-        if options.force_ocr and options.oversample:
+    elif not pageinfo.images and options.is_force_mode:
+        # A page with no images and no text may still have vector art that the
+        # user wants to OCR. Forcing OCR rasterizes the whole page, so take
+        # that to mean YES, go ahead and rasterize.
+        if options.oversample:
             # The user really wants to reprocess this file
             log.info(
                 "page has no images - "
                 f"rasterizing at {options.oversample} DPI because "
-                "--force-ocr --oversample was specified"
+                "--force-ocr --oversample (or --mode force --oversample) was specified"
             )
-        elif options.force_ocr:
+        else:
             # Warn the user they might not want to do this
             log.warning(
                 "page has no images - "
@@ -340,14 +549,26 @@ def is_ocr_required(page_context: PageContext) -> bool:
                 "likely increasing file size. Use --oversample to adjust the "
                 "DPI."
             )
-        else:
-            log.info(
-                "page has no images - "
-                "skipping all processing on this page to avoid losing detail. "
-                "Use --force-ocr if you wish to perform OCR on pages that "
-                "have vector content."
+    elif is_vector_only_page(page_context):
+        # The visible page is kept as is, so OCR costs no detail. Text that was
+        # converted to outlines is only recognizable this way.
+        message = (
+            "page has vector content but no text or images - "
+            "sending to OCR in case it contains text drawn as vector outlines"
+        )
+        if not options.lossless_reconstruction:
+            message += (
+                "; --deskew, --clean-final and --remove-background have no "
+                "effect on this page"
             )
-            ocr_required = False
+        log.info(message)
+    elif not pageinfo.images and not options.lossless_reconstruction:
+        # Image preprocessing would replace this page with a raster of nothing.
+        log.info(
+            "page is blank (no images, text or vector graphics) - "
+            "skipping all processing on this page"
+        )
+        ocr_required = False
 
     if ocr_required and options.skip_big and pageinfo.images:
         pixel_count = pageinfo.width_pixels * pageinfo.height_pixels
@@ -368,16 +589,18 @@ def rasterize_preview(input_file: Path, page_context: PageContext) -> Path:
         [get_canvas_square_dpi(page_context)]
     )
     page_dpi = Resolution(300.0, 300.0).take_min([get_page_square_dpi(page_context)])
-    page_context.plugin_manager.hook.rasterize_pdf_page(
+    page_context.plugin_manager.rasterize_pdf_page(
         input_file=input_file,
         output_file=output_file,
-        raster_device='jpeggray',
+        raster_device=GhostscriptRasterDevice.JPEGGRAY,
         raster_dpi=canvas_dpi,
         pageno=page_context.pageinfo.pageno + 1,
         page_dpi=page_dpi,
         rotation=0,
         filter_vector=False,
         stop_on_soft_error=not page_context.options.continue_on_soft_render_error,
+        options=page_context.options,
+        use_cropbox=False,
     )
     return output_file
 
@@ -397,10 +620,7 @@ def describe_rotation(
         else:
             action = 'rotation appears correct'
     else:
-        if correction != 0:
-            action = 'confidence too low to rotate'
-        else:
-            action = 'no change'
+        action = "confidence too low to rotate" if correction != 0 else "no change"
 
     facing = ''
 
@@ -426,9 +646,10 @@ def get_orientation_correction(preview: Path, page_context: PageContext) -> int:
     which points it (hopefully) upright. _graft.py takes care of the orienting
     the image and text layers.
     """
-    orient_conf = page_context.plugin_manager.hook.get_ocr_engine().get_orientation(
-        preview, page_context.options
+    ocr_engine = page_context.plugin_manager.get_ocr_engine(
+        options=page_context.options
     )
+    orient_conf = ocr_engine.get_orientation(preview, page_context.options)
 
     correction = orient_conf.angle % 360
     log.info(describe_rotation(page_context, orient_conf, correction))
@@ -441,18 +662,35 @@ def get_orientation_correction(preview: Path, page_context: PageContext) -> int:
     return 0
 
 
+def _use_weighted_dpi(dpi_profile: PageResolutionProfile) -> bool:
+    """Decide whether a small high resolution region should not set the page DPI.
+
+    Rendering the whole page at the resolution of a small high-detail patch can
+    produce enormous page images, so we fall back to the area-weighted DPI.
+    That reasoning does not apply when the maximum-DPI images span essentially
+    the whole page (e.g. a full-page text mask over a low resolution
+    background): then the maximum DPI is the page's native resolution, and
+    rendering at it costs little more than the image already contains. The 0.9
+    coverage threshold allows for scans cropped slightly smaller than the page.
+    """
+    return (
+        dpi_profile.average_to_max_dpi_ratio < 0.8
+        and dpi_profile.max_dpi_page_coverage < 0.9
+    )
+
+
 def calculate_image_dpi(page_context: PageContext) -> Resolution:
     """Calculate the DPI for the page image."""
     pageinfo = page_context.pageinfo
     dpi_profile = pageinfo.page_dpi_profile()
-    if dpi_profile and dpi_profile.average_to_max_dpi_ratio < 0.8:
+    if dpi_profile and _use_weighted_dpi(dpi_profile):
         image_dpi = Resolution(dpi_profile.weighted_dpi, dpi_profile.weighted_dpi)
     else:
         image_dpi = pageinfo.dpi
     return image_dpi
 
 
-def calculate_raster_dpi(page_context: PageContext):
+def calculate_raster_dpi(page_context: PageContext) -> RasterDpi:
     """Calculate the DPI for rasterization."""
     # Produce the page image with square resolution or else deskew and OCR
     # will not work properly.
@@ -460,9 +698,9 @@ def calculate_raster_dpi(page_context: PageContext):
     dpi_profile = page_context.pageinfo.page_dpi_profile()
     canvas_dpi = get_canvas_square_dpi(page_context, image_dpi)
     page_dpi = get_page_square_dpi(page_context, image_dpi)
-    if dpi_profile and dpi_profile.average_to_max_dpi_ratio < 0.8:
+    if dpi_profile and _use_weighted_dpi(dpi_profile):
         log.warning(
-            "Weight average image DPI is %0.1f, max DPI is %0.1f. "
+            "Weighted average image DPI is %0.1f, max DPI is %0.1f. "
             "The discrepancy may indicate a high detail region on this page, "
             "but could also indicate a problem with the input PDF file. "
             "Page image will be rendered at %0.1f DPI.",
@@ -470,7 +708,50 @@ def calculate_raster_dpi(page_context: PageContext):
             dpi_profile.max_dpi,
             canvas_dpi.to_scalar(),
         )
-    return canvas_dpi, page_dpi
+    return RasterDpi(canvas=canvas_dpi, page=page_dpi)
+
+
+def _select_raster_device(pageinfo: PageInfo) -> GhostscriptRasterDevice:
+    """Choose the minimum raster device that preserves the page's color depth.
+
+    The device escalates from 1-bit mono through grayscale, indexed, and full
+    color as required by the page's images, image masks, and vector content.
+    Image masks are painted with the current fill color, so a mask painted in
+    gray or color escalates the device even though the mask itself is 1-bit.
+    """
+    colorspaces = [
+        GhostscriptRasterDevice.PNGMONOD,
+        GhostscriptRasterDevice.PNGGRAY,
+        GhostscriptRasterDevice.PNG256,
+        GhostscriptRasterDevice.PNG16M,
+    ]
+    device_idx = 0
+
+    def at_least(colorspace):
+        return max(device_idx, colorspaces.index(colorspace))
+
+    for image in pageinfo.images:
+        if image.type_ == 'stencil':
+            # The fill color used to paint the mask, not the 1-bit mask data,
+            # determines the color depth OCR needs.
+            if image.ink == Ink.color:
+                device_idx = at_least(GhostscriptRasterDevice.PNG16M)
+            elif image.ink == Ink.gray:
+                device_idx = at_least(GhostscriptRasterDevice.PNGGRAY)
+            continue
+        if image.bpc > 1:
+            if image.color == Colorspace.index:
+                device_idx = at_least(GhostscriptRasterDevice.PNG256)
+            elif image.color == Colorspace.gray:
+                device_idx = at_least(GhostscriptRasterDevice.PNGGRAY)
+            else:
+                device_idx = at_least(GhostscriptRasterDevice.PNG16M)
+
+    if pageinfo.has_vector:
+        log.debug(f"Page has vector content, using {GhostscriptRasterDevice.PNG16M}")
+        device_idx = at_least(GhostscriptRasterDevice.PNG16M)
+
+    return colorspaces[device_idx]
 
 
 def rasterize(
@@ -494,40 +775,22 @@ def rasterize(
     Returns:
         Path: The output PNG file path.
     """
-    colorspaces = ['pngmono', 'pnggray', 'png256', 'png16m']
-    device_idx = 0
-
     if remove_vectors is None:
         remove_vectors = page_context.options.remove_vectors
 
     output_file = page_context.get_path(f'rasterize{output_tag}.png')
     pageinfo = page_context.pageinfo
 
-    def at_least(colorspace):
-        return max(device_idx, colorspaces.index(colorspace))
+    device = _select_raster_device(pageinfo)
 
-    for image in pageinfo.images:
-        if image.type_ != 'image':
-            continue  # ignore masks
-        if image.bpc > 1:
-            if image.color == Colorspace.index:
-                device_idx = at_least('png256')
-            elif image.color == Colorspace.gray:
-                device_idx = at_least('pnggray')
-            else:
-                device_idx = at_least('png16m')
+    log.debug(
+        f"Rasterize with {device}, rotation {correction}, mediabox {pageinfo.mediabox}"
+    )
 
-    if pageinfo.has_vector:
-        log.debug("Page has vector content, using png16m")
-        device_idx = at_least('png16m')
+    raster_dpi = calculate_raster_dpi(page_context)
+    canvas_dpi, page_dpi = raster_dpi.canvas, raster_dpi.page
 
-    device = colorspaces[device_idx]
-
-    log.debug(f"Rasterize with {device}, rotation {correction}")
-
-    canvas_dpi, page_dpi = calculate_raster_dpi(page_context)
-
-    page_context.plugin_manager.hook.rasterize_pdf_page(
+    page_context.plugin_manager.rasterize_pdf_page(
         input_file=input_file,
         output_file=output_file,
         raster_device=device,
@@ -537,6 +800,8 @@ def rasterize(
         rotation=correction,
         filter_vector=remove_vectors,
         stop_on_soft_error=not page_context.options.continue_on_soft_render_error,
+        options=page_context.options,
+        use_cropbox=False,
     )
     return output_file
 
@@ -565,7 +830,9 @@ def preprocess_deskew(input_file: Path, page_context: PageContext) -> Path:
     output_file = page_context.get_path('pp_deskew.png')
     dpi = get_page_square_dpi(page_context, calculate_image_dpi(page_context))
 
-    ocr_engine = page_context.plugin_manager.hook.get_ocr_engine()
+    ocr_engine = page_context.plugin_manager.get_ocr_engine(
+        options=page_context.options
+    )
     deskew_angle_degrees = ocr_engine.get_deskew(input_file, page_context.options)
 
     with Image.open(input_file) as im:
@@ -574,7 +841,7 @@ def preprocess_deskew(input_file: Path, page_context: PageContext) -> Path:
         deskewed = im.rotate(
             deskew_angle_degrees,
             resample=Image.Resampling.BICUBIC,
-            fillcolor=ImageColor.getcolor('white', mode=im.mode),  # type: ignore
+            fillcolor=ImageColor.getcolor('white', mode=im.mode),
         )
         deskewed.save(output_file, dpi=dpi)
 
@@ -601,17 +868,37 @@ def create_ocr_image(image: Path, page_context: PageContext) -> Path:
     """
     output_file = page_context.get_path('ocr.png')
     options = page_context.options
+    im: Image.Image
     with Image.open(image) as im:
         log.debug('resolution %r', im.info['dpi'])
 
-        if not options.force_ocr:
+        if options.max_ocr_image_mpixels:
+            # Bound the memory this page costs from here on. Everything
+            # downstream -- masking, the PNG we write, and the OCR engine's own
+            # buffers -- scales with the pixel count, and the OCR engine
+            # dominates it. Downsampling adjusts the DPI to match, so the
+            # recognized text still lands in the right place on the page.
+            size = calculate_downsample(
+                im, max_pixels=round(options.max_ocr_image_mpixels * 1_000_000)
+            )
+            if size != im.size:
+                log.info(
+                    "Downsampling image for OCR from %d x %d to %d x %d to stay "
+                    "within --max-ocr-image-mpixels; the visible page is "
+                    "unaffected",
+                    *im.size,
+                    *size,
+                )
+                im = downsample_image(im, size)
+
+        if not options.is_force_mode:
             # Do not mask text areas when forcing OCR, because we need to OCR
             # all text areas
             mask = None  # Exclude both visible and invisible text from OCR
-            if options.redo_ocr:
+            if options.mode == ProcessingMode.redo:
                 mask = True  # Mask visible text, but not invisible text
 
-            draw = ImageDraw.ImageDraw(im)
+            draw = None
             for textarea in page_context.pageinfo.get_textareas(
                 visible=mask, corrupt=None
             ):
@@ -627,14 +914,26 @@ def create_ocr_image(image: Path, page_context: PageContext) -> Path:
                     im.height - bbox[1] * xyscale[1],
                 )
                 log.debug('blanking %r', pixcoords)
+                if draw is None:
+                    # Constructing the drawing context decodes the image, so wait
+                    # until we know there is something to blank.
+                    draw = ImageDraw.ImageDraw(im)
                 draw.rectangle(pixcoords, fill='white')
                 # draw.rectangle(pixcoords, outline='pink')
 
-        filter_im = page_context.plugin_manager.hook.filter_ocr_image(
+        filter_im = page_context.plugin_manager.filter_ocr_image(
             page=page_context, image=im
         )
-        if filter_im is not None:
+        if filter_im is not None and filter_im is not im:
             im = filter_im
+        elif not has_decoded_pixels(im):
+            # Nothing read or wrote a pixel: no masking was needed, and no filter
+            # replaced or touched the image. Re-encoding it would reproduce the
+            # file we already have, which on a large page costs seconds of CPU and
+            # a full-size buffer, so link to it instead.
+            log.debug("OCR image needs no changes, linking to %s", image)
+            safe_symlink(image, output_file)
+            return output_file
 
         # Pillow requires integer DPI
         dpi = tuple(round(coord) for coord in im.info['dpi'])
@@ -642,26 +941,56 @@ def create_ocr_image(image: Path, page_context: PageContext) -> Path:
     return output_file
 
 
-def ocr_engine_hocr(input_file: Path, page_context: PageContext) -> tuple[Path, Path]:
+def ocr_engine_hocr(input_file: Path, page_context: PageContext) -> OcrEngineOutput:
     """Run the OCR engine and generate hOCR output."""
     hocr_out = page_context.get_path('ocr_hocr.hocr')
     hocr_text_out = page_context.get_path('ocr_hocr.txt')
     options = page_context.options
 
-    ocr_engine = page_context.plugin_manager.hook.get_ocr_engine()
+    ocr_engine = page_context.plugin_manager.get_ocr_engine(options=options)
     ocr_engine.generate_hocr(
         input_file=input_file,
         output_hocr=hocr_out,
         output_text=hocr_text_out,
         options=options,
     )
-    return hocr_out, hocr_text_out
+    return OcrEngineOutput(text=hocr_text_out, ocr=hocr_out)
+
+
+def ocr_engine_direct(input_file: Path, page_context: PageContext) -> OcrEngineOutput:
+    """Run the OCR engine and return OcrElement tree directly.
+
+    This is the modern path for OCR engines that support the generate_ocr() API.
+    It bypasses hOCR file generation for better performance and richer data.
+
+    Args:
+        input_file: The image file to OCR.
+        page_context: The page context with options and path utilities.
+
+    Returns:
+        The OcrElement tree and the path to the text sidecar file.
+    """
+    text_out = page_context.get_path('ocr_direct.txt')
+    options = page_context.options
+
+    ocr_engine = page_context.plugin_manager.get_ocr_engine(options=options)
+    ocr_tree, text_content = ocr_engine.generate_ocr(
+        input_file=input_file,
+        options=options,
+        page_number=page_context.pageno,
+    )
+
+    # Write text sidecar file
+    text_out.write_text(text_content, encoding='utf-8')
+
+    return OcrEngineOutput(text=text_out, ocr_tree=ocr_tree)
 
 
 def should_visible_page_image_use_jpg(pageinfo: PageInfo) -> bool:
     """Determines whether the visible page image should be saved as a JPEG.
 
-    If all images were JPEGs originally, permit a JPEG as output.
+    If all images were JPEGs originally (including FlateDecode+DCTDecode),
+    permit a JPEG as output.
 
     Args:
         pageinfo: The PageInfo object containing information about the page.
@@ -670,7 +999,7 @@ def should_visible_page_image_use_jpg(pageinfo: PageInfo) -> bool:
         A boolean indicating whether the visible page image should be saved as a JPEG.
     """
     return bool(pageinfo.images) and all(
-        im.enc == Encoding.jpeg for im in pageinfo.images
+        im.enc in (Encoding.jpeg, Encoding.flate_jpeg) for im in pageinfo.images
     )
 
 
@@ -712,64 +1041,125 @@ def create_pdf_page_from_image(
     pageinfo = page_context.pageinfo
     pagesize = 72.0 * float(pageinfo.width_inches), 72.0 * float(pageinfo.height_inches)
     effective_rotation = (pageinfo.rotation - orientation_correction) % 360
-    if effective_rotation % 180 == 90:
+    swap_axis = effective_rotation % 180 == 90
+    if swap_axis:
         pagesize = pagesize[1], pagesize[0]
 
-    # This create a single page PDF
-    with open(image, 'rb') as imfile, open(output_file, 'wb') as pdf:
+    # Create a new single page PDF to hold
+    bio = BytesIO()
+    with image.open('rb') as imfile:
         log.debug('convert')
 
         layout_fun = img2pdf.get_layout_fun(pagesize)
         img2pdf.convert(
-            imfile, layout_fun=layout_fun, outputstream=pdf, **IMG2PDF_KWARGS
+            imfile,
+            layout_fun=layout_fun,
+            outputstream=bio,
+            engine=img2pdf.Engine.pikepdf,
+            rotation=img2pdf.Rotation.ifvalid,
         )
         log.debug('convert done')
 
-    output_file = page_context.plugin_manager.hook.filter_pdf_page(
+    # img2pdf does not generate boxes correctly, so we fix them
+    bio.seek(0)
+    fix_pagepdf_boxes(bio, output_file, page_context, swap_axis=swap_axis)
+
+    output_file = page_context.plugin_manager.filter_pdf_page(
         page=page_context, image_filename=image, output_pdf=output_file
-    )
-    return output_file
-
-
-def render_hocr_page(hocr: Path, page_context: PageContext) -> Path:
-    """Render the hOCR page to a PDF."""
-    options = page_context.options
-    output_file = page_context.get_path('ocr_hocr.pdf')
-    if hocr.stat().st_size == 0:
-        # If hOCR file is empty (skipped page marker), create an empty PDF file
-        output_file.touch()
-        return output_file
-
-    dpi = get_page_square_dpi(page_context, calculate_image_dpi(page_context))
-    debug_mode = options.pdf_renderer == 'hocrdebug'
-
-    HocrTransform(
-        hocr_filename=hocr,
-        dpi=dpi.to_scalar(),  # square
-        debug=debug_mode,
-    ).to_pdf(
-        out_filename=output_file,
-        image_filename=None,
     )
     return output_file
 
 
 def ocr_engine_textonly_pdf(
     input_image: Path, page_context: PageContext
-) -> tuple[Path, Path]:
+) -> OcrEngineOutput:
     """Run the OCR engine and generate a text-only PDF (will look blank)."""
     output_pdf = page_context.get_path('ocr_tess.pdf')
     output_text = page_context.get_path('ocr_tess.txt')
     options = page_context.options
 
-    ocr_engine = page_context.plugin_manager.hook.get_ocr_engine()
+    ocr_engine = page_context.plugin_manager.get_ocr_engine(options=options)
     ocr_engine.generate_pdf(
         input_file=input_image,
         output_pdf=output_pdf,
         output_text=output_text,
         options=options,
     )
-    return (output_pdf, output_text)
+    return OcrEngineOutput(text=output_text, ocr=output_pdf)
+
+
+def _offset_rect(rect: tuple[float, float, float, float], offset: tuple[float, float]):
+    """Offset a rectangle by a given amount."""
+    return (
+        rect[0] + offset[0],
+        rect[1] + offset[1],
+        rect[2] + offset[0],
+        rect[3] + offset[1],
+    )
+
+
+def _adjust_pagebox(
+    page: pikepdf.Page,
+    media_box: FloatRect,
+    name: pikepdf.Name,
+    target_box: FloatRect,
+    offset: tuple[float, float],
+    swap_axis: bool,
+):
+    if media_box == target_box:
+        return
+    box = _offset_rect(target_box, offset)
+    if swap_axis:
+        box = box[1], box[0], box[3], box[2]
+    page[name] = box
+    log.debug(f"{str(name)} = {target_box}")
+
+
+def fix_pagepdf_boxes(
+    infile: Path | BinaryIO,
+    out_file: Path,
+    page_context: PageContext,
+    swap_axis: bool = False,
+) -> Path:
+    """Fix the bounding boxes in a single page PDF.
+
+    The single page PDF is created with a normal MediaBox with its lower left corner
+    at (0, 0). infile is the single page PDF. page_context.mediabox has the original
+    file's mediabox, which may have a different origin. We need to adjust the other
+    boxes in the single page PDF to match the effect they had on the original page.
+
+    When correcting page rotation, we create a single page PDF that is correctly
+    rotated instead of an incorrectly rotated and then setting page.Rotate on it.
+    If rotation is either 90 or 270 degrees, then this function can be called
+    with swap_axis to swap the X and Y coordinates of all the boxes.
+
+    We are not concerned with solving degenerate cases where the boxes overlap or
+    or express invalid rectangles. We merely pass the boxes, producing a
+    transformation equivalent to the change made by constructing a new page image.
+    """
+    with pikepdf.open(infile, conversion_mode='explicit') as pdf:
+        for page in pdf.pages:
+            log.debug(
+                f"initial mediabox={page.MediaBox} and pageinfo "
+                f"mediabox={page_context.pageinfo.mediabox}"
+            )
+            mediabox = page_context.pageinfo.mediabox
+            offset = -mediabox[0], -mediabox[1]
+            if swap_axis:
+                mediabox = mediabox[1], mediabox[0], mediabox[3], mediabox[2]
+            boxes = ['CropBox', 'TrimBox', 'ArtBox', 'BleedBox']
+            for box_name in boxes:
+                _adjust_pagebox(
+                    page,
+                    mediabox,
+                    pikepdf.Name(f"/{box_name}"),
+                    getattr(page_context.pageinfo, box_name.lower()),
+                    offset,
+                    swap_axis,
+                )
+
+        pdf.save(out_file)
+    return out_file
 
 
 def generate_postscript_stub(context: PdfContext) -> Path:
@@ -805,21 +1195,69 @@ def convert_to_pdfa(input_pdf: Path, input_ps_stub: Path, context: PdfContext) -
     # NULs in DocumentInfo seem to be common since older Acrobats included them.
     # pikepdf can deal with this, but we make the world a better place by
     # stamping them out as soon as possible.
-    with pikepdf.open(input_pdf) as pdf_file:
-        if repair_docinfo_nuls(pdf_file):
+    with pikepdf.open(input_pdf, conversion_mode='explicit') as pdf_file:
+        # Ghostscript would substitute and re-embed any non-embedded CID font to
+        # satisfy PDF/A, corrupting CJK text (e.g. an Acrobat OCR layer) in the
+        # process. Refuse rather than silently damage the user's text layer.
+        nonembedded = find_nonembedded_cid_fonts(pdf_file)
+        if nonembedded:
+            raise NonEmbeddedFontsError(nonembedded)
+        # Ghostscript's PDF/A conversion drops /AcroForm fields and widget
+        # annotations, leaving what their appearance streams draw. Warn rather
+        # than refuse, since PDF/A was requested explicitly. Force modes
+        # flatten the form on purpose.
+        if not options.is_force_mode and has_acroform(pdf_file):
+            log.warning(
+                "The input PDF contains an interactive form (/AcroForm). PDF/A "
+                "conversion will remove its fields, leaving a static picture "
+                "of the filled form. Use --output-type pdf to keep the "
+                "form fillable."
+            )
+        # Ghostscript loses the Unicode meaning of glyph names in the simple
+        # fonts it rewrites, unless it is given as /ToUnicode (issue #1297).
+        added_tounicode = add_simple_font_tounicode(pdf_file)
+        if added_tounicode:
+            log.debug('Added /ToUnicode to %d font(s)', added_tounicode)
+        modified = repair_docinfo_nuls(pdf_file) or bool(added_tounicode)
+        # Ghostscript draws fields as last saved, even if the form says that
+        # they need to be redrawn. Pages that were not rasterized keep their
+        # fields even in force modes.
+        refreshed = refresh_appearances(input_pdf, pdf_file)
+        warn_not_updated(refreshed)
+        if refreshed.updated:
+            modified = True
+        # Ghostscript drops annotations without the Print flag, hyperlinks
+        # included, when it converts to PDF/A. Unless Ghostscript was chosen,
+        # speculative conversion has already reported hidden annotations.
+        if repair_annotations_for_ghostscript(
+            pdf_file, report_removed=options.pdfa_backend == 'ghostscript'
+        ):
+            modified = True
+        if modified:
             pdf_file.save(fix_docinfo_file)
         else:
             safe_symlink(input_pdf, fix_docinfo_file)
 
-    context.plugin_manager.hook.generate_pdfa(
+    # Extract PDF/A part correctly
+    if options.output_type.startswith('pdfa'):
+        if options.output_type == 'pdfa':
+            pdfa_part = '2'  # Default to PDF/A-2
+        else:
+            pdfa_part = options.output_type.split('-')[
+                -1
+            ]  # Extract number from pdfa-1, pdfa-2, etc.
+    else:
+        pdfa_part = '2'  # Fallback
+
+    context.plugin_manager.generate_pdfa(
         pdf_version=input_pdfinfo.min_version,
         pdf_pages=[fix_docinfo_file],
         pdfmark=input_ps_stub,
         output_file=output_file,
         context=context,
-        pdfa_part=options.output_type[-1],  # is pdfa-1, pdfa-2, or pdfa-3
+        pdfa_part=pdfa_part,
         progressbar_class=(
-            context.plugin_manager.hook.get_progressbar_class()
+            context.plugin_manager.get_progressbar_class()
             if options.progress_bar
             else None
         ),
@@ -829,43 +1267,338 @@ def convert_to_pdfa(input_pdf: Path, input_ps_stub: Path, context: PdfContext) -
     return output_file
 
 
+def _internal_backend_failed(reason: str) -> PdfaConversionFailedError:
+    return PdfaConversionFailedError(
+        f"--pdfa-backend internal could not produce PDF/A: {reason}\n"
+        "Use --pdfa-backend auto or ghostscript to convert with Ghostscript, "
+        "or --output-type pdf to skip PDF/A."
+    )
+
+
+def _describe_unapproved(report: Report) -> str:
+    """Say why pikepdf's PDF/A validator did not approve a file."""
+    if report.verdict == 'not_checked':
+        return (
+            f"it contains {len(report.unsupported)} construct(s) pikepdf's "
+            "validator does not check, so it could not be confirmed as PDF/A"
+        )
+    return f"it failed validation with {len(report.violations)} violation(s)"
+
+
+def try_speculative_pdfa(input_pdf: Path, context: PdfContext) -> Path | None:
+    """Try PDF/A conversion without Ghostscript, validated by pikepdf.
+
+    This repairs and declares the PDF/A structures directly with
+    `pikepdf.pdfa.save`, which validates the bytes it writes and keeps them
+    only if they pass. If validation passes, returns the converted file. If
+    the verdict is 'fail' or 'not_checked', returns None to signal that
+    Ghostscript should be used, or, for the 'pdfa' output types with
+    ``--pdfa-backend internal``, raises.
+
+    With ``--pdfa-backend ghostscript`` nothing is attempted and None is
+    returned.
+
+    Args:
+        input_pdf: Path to the PDF to convert
+        context: The PDF context
+
+    Returns:
+        Path to valid PDF/A file, or None if speculative conversion failed
+
+    Raises:
+        PdfaConversionFailedError: If ``--pdfa-backend internal`` is required to
+            produce PDF/A (a 'pdfa' output type) and could not.
+    """
+    from pikepdf.pdfa import PdfaError
+
+    options = context.options
+    if options.pdfa_backend == 'ghostscript':
+        log.debug('Using Ghostscript for PDF/A, as --pdfa-backend ghostscript')
+        return None
+    required = options.pdfa_backend == 'internal' and options.output_type.startswith(
+        'pdfa'
+    )
+    fallback = '' if options.pdfa_backend == 'internal' else '; using Ghostscript'
+
+    output_file = context.get_path('speculative_pdfa.pdf')
+    flavour = output_type_to_flavour(options.output_type)
+    try:
+        speculative_pdfa_conversion(input_pdf, output_file, options.output_type)
+    except PdfaError as e:
+        report = e.report
+        log_prepare_result(report.prepared)
+    except Exception as e:  # pylint: disable=broad-except
+        if required:
+            raise _internal_backend_failed(f"the conversion failed ({e})") from e
+        log.debug('Speculative PDF/A conversion failed: %s', e)
+        return None
+    else:
+        log.info('Speculative PDF/A conversion succeeded - skipping Ghostscript')
+        return output_file
+
+    if required:
+        raise _internal_backend_failed(
+            f"{_describe_unapproved(report)}.\n" + report.summary()
+        )
+    log.info(
+        'Speculative PDF/A-%s conversion was not used: %s%s',
+        flavour.value,
+        _describe_unapproved(report),
+        fallback,
+    )
+    log.debug('%s', report.summary(limit=len(report.findings)))
+    return None
+
+
+def _ghostscript_pdfa_fallback(input_pdf: Path, context: PdfContext) -> Path | None:
+    """Best-effort PDF/A conversion via Ghostscript for 'auto' output type.
+
+    Returns the converted PDF/A path, or None if Ghostscript is unavailable,
+    fails, or cannot produce valid PDF/A. Never raises: 'auto' mode degrades to
+    a regular PDF instead of erroring or emitting corrupted output.
+
+    Args:
+        input_pdf: Path to the PDF to convert.
+        context: The PDF context.
+    """
+    from ocrmypdf._exec import ghostscript
+
+    if not ghostscript.available():
+        return None
+    try:
+        ps_stub = generate_postscript_stub(context)
+        gs_out = convert_to_pdfa(input_pdf, ps_stub, context)
+    except (
+        SubprocessOutputError,
+        ColorConversionNeededError,
+        NonEmbeddedFontsError,
+    ) as e:
+        log.info('Auto mode: Ghostscript could not produce PDF/A (%s)', e)
+        return None
+    if not file_claims_pdfa(gs_out)['pass']:
+        log.info('Auto mode: Ghostscript output is not valid PDF/A')
+        return None
+    return gs_out
+
+
+def _auto_keeps_regular_pdf(input_pdf: Path, context: PdfContext) -> bool:
+    """Return True if 'auto' output type must not attempt PDF/A at all.
+
+    Non-embedded CID fonts cannot be made PDF/A without Ghostscript font
+    substitution that corrupts CID/CJK text. An interactive form cannot be
+    made PDF/A without removing its fields, unless a force mode is flattening
+    the form on purpose. Rather than risk an existing text layer or form,
+    'auto' downgrades to a regular PDF (the same outcome as any other case
+    where best-effort PDF/A is not achievable).
+
+    Args:
+        input_pdf: The PDF that would be converted.
+        context: The PDF context, used to tell force mode from the others.
+    """
+    with pikepdf.open(input_pdf, conversion_mode='explicit') as pdf_file:
+        nonembedded = find_nonembedded_cid_fonts(pdf_file)
+        interactive_form = not context.options.is_force_mode and has_acroform(pdf_file)
+    if nonembedded:
+        log.info(
+            "Auto mode: input has non-embedded CID fonts (%s) that cannot be "
+            "converted to PDF/A without corrupting the text; outputting a "
+            "regular PDF. Use --output-type pdf to select this explicitly.",
+            ', '.join(sorted(nonembedded)),
+        )
+        return True
+    if interactive_form:
+        log.info(
+            "Auto mode: input has an interactive form (/AcroForm) that PDF/A "
+            "conversion would remove; outputting a regular PDF. Use "
+            "--output-type pdf to keep the fields, or --force-ocr to flatten "
+            "the form on purpose.",
+        )
+        return True
+    return False
+
+
+def _pdfa_without_speculation(input_pdf: Path, context: PdfContext) -> Path | None:
+    """Convert to PDF/A with Ghostscript, after speculative conversion failed.
+
+    For the 'pdfa' output types, Ghostscript must succeed, and errors are
+    raised. For 'auto', Ghostscript is best-effort (unless ``--pdfa-backend
+    internal`` rules it out), and None means a regular PDF is to be output.
+
+    Args:
+        input_pdf: The PDF that speculative conversion started from.
+        context: The PDF context.
+
+    Returns:
+        The PDF/A file, or None for a regular PDF.
+    """
+    options = context.options
+    if options.output_type.startswith('pdfa'):
+        ps_stub_out = generate_postscript_stub(context)
+        return convert_to_pdfa(input_pdf, ps_stub_out, context)
+    if options.pdfa_backend != 'internal':
+        gs_out = _ghostscript_pdfa_fallback(input_pdf, context)
+        if gs_out is not None:
+            log.info('Auto mode: produced PDF/A via Ghostscript')
+            return gs_out
+    log.info('Auto mode: could not produce PDF/A, outputting regular PDF')
+    return None
+
+
+def _fix_metadata_and_optimize(
+    input_pdf: Path,
+    context: PdfContext,
+    executor: Executor,
+    pdfa_output_type: str | None,
+    optimize_filename: str = 'optimize.pdf',
+) -> FinishedPdf:
+    """Run the metadata fixup and the optimizer, the last steps of the pipeline.
+
+    A PDF/A file is saved with the settings pikepdf pins for its flavour, so
+    that the bytes written remain valid PDF/A.
+
+    ``optimize_filename`` names the optimizer's output in the working folder.
+    """
+    optimizing = context.plugin_manager.is_optimization_enabled(context=context)
+    output_type = context.options.output_type
+    save_settings = get_pdf_save_settings(
+        pdfa_output_type or ('pdf' if output_type == 'auto' else output_type)
+    )
+    save_settings['linearize'] = not optimizing and should_linearize(input_pdf, context)
+    pdf_out = metadata_fixup(
+        input_pdf,
+        context,
+        pdf_save_settings=save_settings,
+        pdfa_output_type=pdfa_output_type,
+    )
+    return optimize_pdf(pdf_out, context, executor, optimize_filename)
+
+
+def _final_speculative_pdfa_passes(output_pdf: Path, context: PdfContext) -> bool:
+    """Validate the final file of a speculative PDF/A conversion.
+
+    The metadata fixup and the optimizer rewrite the candidate that
+    `try_speculative_pdfa` approved, so the file that is output is validated
+    again, with `pikepdf.pdfa.validate_written`. A 'not_checked' verdict is
+    treated like 'fail'.
+
+    Raises:
+        PdfaConversionFailedError: If ``--pdfa-backend internal`` is required to
+            produce PDF/A (a 'pdfa' output type) and the file is not approved.
+    """
+    from pikepdf.pdfa import validate_written
+
+    options = context.options
+    flavour = output_type_to_flavour(options.output_type)
+    report = validate_written(output_pdf, flavour)
+    if report.verdict == 'pass':
+        log.debug('Final PDF/A-%s output validated', flavour.value)
+        return True
+    if options.pdfa_backend == 'internal' and options.output_type.startswith('pdfa'):
+        raise _internal_backend_failed(
+            f"after metadata and optimization, {_describe_unapproved(report)}.\n"
+            + report.summary()
+        )
+    fallback = '' if options.pdfa_backend == 'internal' else '; using Ghostscript'
+    log.info(
+        'Speculative PDF/A-%s output was not used after metadata and '
+        'optimization: %s%s',
+        flavour.value,
+        _describe_unapproved(report),
+        fallback,
+    )
+    log.info('%s', report.summary())
+    return False
+
+
+def finish_output_pdf(
+    input_pdf: Path, context: PdfContext, executor: Executor
+) -> FinishedPdf:
+    """Produce the output file: convert to PDF/A if needed, fix metadata, optimize.
+
+    For the 'pdfa' output types and 'auto', PDF/A is attempted first by
+    speculative conversion (`try_speculative_pdfa`). Its candidate then goes
+    through the metadata fixup and the optimizer, and the final file is
+    validated again, since it is the file that is output. If speculative
+    conversion or the final validation fails, Ghostscript converts
+    *input_pdf* instead, and its output goes through the same final steps:
+
+    - for the 'pdfa' output types, Ghostscript is required, or with
+      ``--pdfa-backend internal``, PdfaConversionFailedError is raised;
+    - for 'auto', Ghostscript is best-effort, and a regular PDF is output if
+      it is unavailable, fails, or is ruled out by ``--pdfa-backend internal``.
+      Inputs with non-embedded CID fonts are output as regular PDF without
+      attempting PDF/A. Inputs with an interactive form are too, unless a
+      force mode is flattening the form.
+
+    For 'auto', the output type achieved, 'pdfa' or 'pdf', is recorded as
+    ``_actual_output_type`` in the options' ``extra_attrs``.
+
+    Args:
+        input_pdf: The PDF to finish.
+        context: The PDF context.
+        executor: The executor for the optimizer.
+
+    Returns:
+        The output file and the optimizer's messages.
+    """
+    options = context.options
+    output_type = options.output_type
+    auto = output_type == 'auto'
+    if not auto and not output_type.startswith('pdfa'):
+        return _fix_metadata_and_optimize(input_pdf, context, executor, None)
+    pdfa_output_type = 'pdfa' if auto else output_type
+
+    def finish(pdf: Path | None, *, retry: bool = False) -> FinishedPdf:
+        if auto:
+            options.extra_attrs['_actual_output_type'] = (
+                'pdf' if pdf is None else 'pdfa'
+            )
+        # The Ghostscript fallback after a rejected speculative candidate
+        # reruns these steps; the optimizer output of the first run is a
+        # real file on Windows, which safe_symlink will not overwrite.
+        optimize_filename = 'optimize-fallback.pdf' if retry else 'optimize.pdf'
+        if pdf is None:
+            return _fix_metadata_and_optimize(
+                input_pdf, context, executor, None, optimize_filename
+            )
+        return _fix_metadata_and_optimize(
+            pdf, context, executor, pdfa_output_type, optimize_filename
+        )
+
+    if auto and _auto_keeps_regular_pdf(input_pdf, context):
+        return finish(None)
+
+    speculative = try_speculative_pdfa(input_pdf, context)
+    if speculative is not None:
+        result = finish(speculative)
+        if _final_speculative_pdfa_passes(result.pdf, context):
+            return result
+
+    gs_out = _pdfa_without_speculation(input_pdf, context)
+    if gs_out is not None and not file_claims_pdfa(gs_out)['pass']:
+        # Ghostscript was asked for PDF/A and did not declare it. Leave the
+        # metadata undeclared too, so that the failure is reported.
+        if auto:
+            options.extra_attrs['_actual_output_type'] = 'pdf'
+        optimize_filename = (
+            'optimize-fallback.pdf' if speculative is not None else 'optimize.pdf'
+        )
+        return _fix_metadata_and_optimize(
+            gs_out, context, executor, None, optimize_filename
+        )
+    return finish(gs_out, retry=speculative is not None)
+
+
 def should_linearize(working_file: Path, context: PdfContext) -> bool:
     """Determine whether the PDF should be linearized.
 
     For smaller files, linearization is not worth the effort.
     """
-    filesize = os.stat(working_file).st_size
-    if filesize > (context.options.fast_web_view * 1_000_000):
-        return True
-    return False
+    filesize = working_file.stat().st_size
+    return filesize > (context.options.fast_web_view * 1_000_000)
 
 
-def get_pdf_save_settings(output_type: str) -> dict[str, Any]:
-    """Get pikepdf.Pdf.save settings for the given output type.
-
-    Essentially, don't use features that are incompatible with a given
-    PDF/A specification.
-    """
-    if output_type == 'pdfa-1':
-        # Trigger recompression to ensure object streams are removed, because
-        # Acrobat complains about them in PDF/A-1b validation.
-        return dict(
-            preserve_pdfa=True,
-            compress_streams=True,
-            stream_decode_level=pikepdf.StreamDecodeLevel.generalized,
-            object_stream_mode=pikepdf.ObjectStreamMode.disable,
-        )
-    else:
-        return dict(
-            preserve_pdfa=True,
-            compress_streams=True,
-            object_stream_mode=(pikepdf.ObjectStreamMode.generate),
-        )
-
-
-def _file_size_ratio(
-    input_file: Path, output_file: Path
-) -> tuple[float | None, float | None]:
+def _file_size_ratio(input_file: Path, output_file: Path) -> FileSizeRatio | None:
     """Calculate ratio of input to output file sizes and percentage savings.
 
     Args:
@@ -873,25 +1606,27 @@ def _file_size_ratio(
         output_file (Path): The path to the output file.
 
     Returns:
-        tuple[float | None, float | None]: A tuple containing the file size
-        ratio and the percentage savings achieved by the output file size
-        compared to the input file size.
+        The file size ratio and the savings achieved by the output file size
+        compared to the input file size, or None if the output file is empty.
     """
     input_size = input_file.stat().st_size
     output_size = output_file.stat().st_size
     if output_size == 0:
-        return None, None
-    ratio = input_size / output_size
-    savings = 1 - output_size / input_size
-    return ratio, savings
+        return None
+    return FileSizeRatio(
+        ratio=input_size / output_size, savings=1 - output_size / input_size
+    )
 
 
 def optimize_pdf(
-    input_file: Path, context: PdfContext, executor: Executor
-) -> tuple[Path, Sequence[str]]:
+    input_file: Path,
+    context: PdfContext,
+    executor: Executor,
+    output_filename: str = 'optimize.pdf',
+) -> FinishedPdf:
     """Optimize the given PDF file."""
-    output_file = context.get_path('optimize.pdf')
-    output_pdf, messages = context.plugin_manager.hook.optimize_pdf(
+    output_file = context.get_path(output_filename)
+    output_pdf, messages = context.plugin_manager.optimize_pdf(
         input_pdf=input_file,
         output_pdf=output_file,
         context=context,
@@ -899,18 +1634,20 @@ def optimize_pdf(
         linearize=should_linearize(input_file, context),
     )
 
-    ratio, savings = _file_size_ratio(input_file, output_file)
-    if ratio:
-        log.info(f"Image optimization ratio: {ratio:.2f} savings: {(savings):.1%}")
-    ratio, savings = _file_size_ratio(context.origin, output_file)
-    if ratio:
-        log.info(f"Total file size ratio: {ratio:.2f} savings: {(savings):.1%}")
-    return output_pdf, messages
+    size = _file_size_ratio(input_file, output_file)
+    if size and size.ratio:
+        log.info(
+            f"Image optimization ratio: {size.ratio:.2f} savings: {size.savings:.1%}"
+        )
+    size = _file_size_ratio(context.origin, output_file)
+    if size and size.ratio:
+        log.info(f"Total file size ratio: {size.ratio:.2f} savings: {size.savings:.1%}")
+    return FinishedPdf(pdf=output_pdf, optimize_messages=messages)
 
 
 def enumerate_compress_ranges(
     iterable: Iterable[T],
-) -> Iterator[tuple[tuple[int, int], T | None]]:
+) -> Iterator[CompressedRange[T]]:
     """Enumerate the ranges of non-empty elements in an iterable.
 
     Compresses consecutive ranges of length 1 into single elements.
@@ -919,22 +1656,26 @@ def enumerate_compress_ranges(
         iterable: An iterable of elements to enumerate.
 
     Yields:
-        A tuple containing a range of indices and the corresponding element.
-        If the element is None, the range represents a skipped range of indices.
+        A range of indices and the corresponding element. If the element is
+        None, the range represents a skipped range of indices.
     """
-    skipped_from, index = None, None
+    skipped_from: int | None = None
+    index: int | None = None
     for index, txt_file in enumerate(iterable):
         index += 1
         if txt_file:
             if skipped_from is not None:
-                yield (skipped_from, index - 1), None
+                yield CompressedRange(skipped_from, index - 1, None)
                 skipped_from = None
-            yield (index, index), txt_file
+            yield CompressedRange(index, index, txt_file)
         else:
             if skipped_from is None:
                 skipped_from = index
     if skipped_from is not None:
-        yield (skipped_from, index), None
+        # skipped_from can only be set inside the loop above, so the loop
+        # must have run at least once and index is guaranteed to be an int.
+        assert index is not None
+        yield CompressedRange(skipped_from, index, None)
 
 
 def merge_sidecars(txt_files: Iterable[Path | None], context: PdfContext) -> Path:
@@ -945,8 +1686,9 @@ def merge_sidecars(txt_files: Iterable[Path | None], context: PdfContext) -> Pat
     and returns the path to the merged file.
     """
     output_file = context.get_path('sidecar.txt')
-    with open(output_file, 'w', encoding="utf-8") as stream:
-        for (from_, to_), txt_file in enumerate_compress_ranges(txt_files):
+    with output_file.open('w', encoding="utf-8") as stream:
+        for page_range in enumerate_compress_ranges(txt_files):
+            from_, to_, txt_file = page_range.first, page_range.last, page_range.item
             if from_ != 1:
                 stream.write('\f')  # Form feed between pages for all pages after first
             if txt_file:
@@ -955,34 +1697,113 @@ def merge_sidecars(txt_files: Iterable[Path | None], context: PdfContext) -> Pat
                 # others don't. Remove it if it exists, since we add one manually.
                 stream.write(txt.removesuffix('\f'))
             else:
-                if from_ != to_:
-                    pages = f'{from_}-{to_}'
-                else:
-                    pages = f'{from_}'
+                pages = f"{from_}-{to_}" if from_ != to_ else f"{from_}"
                 stream.write(f'[OCR skipped on page(s) {pages}]')
     return output_file
 
 
-def copy_final(
-    input_file: Path, output_file: str | Path | BinaryIO, original_file: Path | None
-) -> None:
+def _keep_owner_and_mode(path: Path, original: os.stat_result) -> bool:
+    """Give ``path`` the owner and permissions of the file it will replace.
+
+    Returns False if that is not possible.
+    """
+    try:
+        if hasattr(os, 'chown'):
+            created = path.stat()
+            if (created.st_uid, created.st_gid) != (original.st_uid, original.st_gid):
+                os.chown(path, original.st_uid, original.st_gid)
+        path.chmod(stat.S_IMODE(original.st_mode))
+    except OSError:
+        return False
+    return True
+
+
+def _discard_temp_file(temp_file: Path) -> None:
+    with suppress(OSError):
+        # Windows will not delete a file that has taken on the read-only attribute
+        temp_file.chmod(stat.S_IWRITE | stat.S_IREAD)
+        temp_file.unlink(missing_ok=True)
+
+
+def _replace_existing_file(input_stream: BinaryIO, output_file: Path) -> bool:
+    """Replace an existing output file, without ever leaving it incomplete.
+
+    Writing over a file in place empties it first, so a run that is killed or
+    fails while writing destroys the previous contents. When the input and
+    output are the same file, those are the only copy of the user's document.
+    Instead, the new contents are written to a temporary file alongside, which
+    is then renamed over the output file.
+
+    Renaming creates a new file, so this is only done when nothing else about
+    the output file would change. Returns False, having changed nothing, if
+    the output is not an existing regular file, has other hard links, cannot
+    keep its owner and permissions, or cannot be renamed over (for example, a
+    file that is bind-mounted into a container). The caller then writes in
+    place. A symbolic link is followed and the file it refers to is replaced.
+
+    Errors while writing the new contents are raised, since writing in place
+    would likely fail in the same way, after emptying the output file.
+    """
+    try:
+        target = output_file.resolve(strict=True)
+        original = target.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(original.st_mode) or original.st_nlink > 1:
+        return False
+    try:
+        fd, temp_name = mkstemp(
+            dir=target.parent, prefix=f'.{target.name}.', suffix='.tmp'
+        )
+    except OSError:
+        return False
+    temp_file = Path(temp_name)
+    try:
+        with os.fdopen(fd, 'wb') as temp_stream:
+            copyfileobj(input_stream, temp_stream)
+            temp_stream.flush()
+            os.fsync(temp_stream.fileno())
+        if _keep_owner_and_mode(temp_file, original):
+            try:
+                temp_file.replace(target)
+            except OSError as e:
+                log.debug('Could not rename over %s, writing in place: %s', target, e)
+            else:
+                return True
+    except BaseException:
+        _discard_temp_file(temp_file)
+        raise
+    _discard_temp_file(temp_file)
+    input_stream.seek(0)
+    return False
+
+
+def copy_final(input_file: Path, output_file: IOTarget | PathOrIO) -> None:
     """Copy the final temporary file to the output destination.
 
     Args:
-        input_file (Path): The intermediate input file to copy.
-        output_file (str | Path | BinaryIO): The output file to copy to.
-        original_file: The original file to copy attributes from.
-
-    Returns:
-        None
+        input_file: The intermediate input file to copy.
+        output_file: Where to copy it: an :class:`IOTarget`, or an output
+            option value, where ``'-'`` means standard output.
     """
-    log.debug('%s -> %s', input_file, output_file)
+    destination = IOTarget.destination(output_file)
+    log.debug('%s -> %s', input_file, destination)
     with input_file.open('rb') as input_stream:
-        if output_file == '-':
-            copyfileobj(input_stream, sys.stdout.buffer)  # type: ignore[misc]
-            sys.stdout.flush()
-        elif hasattr(output_file, 'writable'):
-            output_stream = cast(BinaryIO, output_file)
+        if destination.kind is IOKind.STDOUT:
+            fd = get_protected_stdout_fd()
+            if fd is not None:
+                # Stdout protection is active: write to the preserved real
+                # stdout. dup the saved fd so the with-block's close() does not
+                # close our long-lived descriptor.
+                with os.fdopen(os.dup(fd), 'wb') as stdout_stream:
+                    copyfileobj(input_stream, stdout_stream)
+                    stdout_stream.flush()
+            else:
+                # No protection installed (e.g. plain API use): legacy behavior.
+                copyfileobj(input_stream, sys.stdout.buffer)  # type: ignore[misc]
+                sys.stdout.flush()
+        elif destination.is_stream:
+            output_stream = cast(BinaryIO, destination.stream)
             copyfileobj(input_stream, output_stream)  # type: ignore[misc]
             with suppress(AttributeError):
                 output_stream.flush()
@@ -990,5 +1811,9 @@ def copy_final(
             # At this point we overwrite the output_file specified by the user
             # use copyfileobj because then we use open() to create the file and
             # get the appropriate umask, ownership, etc.
-            with open(output_file, 'w+b') as output_stream:
+            assert destination.path is not None
+            output_path = destination.path
+            if _replace_existing_file(input_stream, output_path):
+                return
+            with output_path.open('w+b') as output_stream:
                 copyfileobj(input_stream, output_stream)

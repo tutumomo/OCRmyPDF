@@ -7,15 +7,15 @@ from __future__ import annotations
 
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
-from typing import Any, Callable, TypeVar
+from collections.abc import Callable, Iterable
+from typing import Any, TypeVar, cast
 
 from ocrmypdf._progressbar import NullProgressBar, ProgressBar
 
 T = TypeVar('T')
 
 
-def _task_noop(*_args, **_kwargs):
+def _task_noop(*_args, **_kwargs) -> None:
     return
 
 
@@ -26,6 +26,12 @@ def _task_finished_noop(_result: Any, pbar: ProgressBar):
 class Executor(ABC):
     """Abstract concurrent executor."""
 
+    #: Deprecated and unused. ``Executor.__call__`` no longer serializes worker
+    #: pools, so that several OCR jobs may run concurrently in one interpreter.
+    #: The invariant this used to protect - that only one progress bar renders
+    #: on the shared console - is now enforced by the progress bar itself.
+    #: Retained so that third-party ``_execute`` overrides referencing it keep
+    #: working; it will be removed in a future major release.
     pool_lock = threading.Lock()
     pbar_class = NullProgressBar
 
@@ -72,18 +78,20 @@ class Executor(ABC):
         if not task_finished:
             task_finished = _task_finished_noop
         if not task:
-            task = _task_noop
+            # _task_noop always returns None, but T is unbound here (it's
+            # only meaningful when a real task is supplied); task_finished's
+            # own no-op default accepts Any, so this is safe.
+            task = cast('Callable[..., T]', _task_noop)
 
-        with self.pool_lock:
-            self._execute(
-                use_threads=use_threads,
-                max_workers=max_workers,
-                progress_kwargs=progress_kwargs,
-                worker_initializer=worker_initializer,
-                task=task,
-                task_arguments=task_arguments,
-                task_finished=task_finished,
-            )
+        self._execute(
+            use_threads=use_threads,
+            max_workers=max_workers,
+            progress_kwargs=progress_kwargs,
+            worker_initializer=worker_initializer,
+            task=task,
+            task_arguments=task_arguments,
+            task_finished=task_finished,
+        )
 
     @abstractmethod
     def _execute(
@@ -101,8 +109,8 @@ class Executor(ABC):
 
 
 def setup_executor(plugin_manager) -> Executor:
-    pbar_class = plugin_manager.hook.get_progressbar_class()
-    return plugin_manager.hook.get_executor(progressbar_class=pbar_class)
+    pbar_class = plugin_manager.get_progressbar_class()
+    return plugin_manager.get_executor(progressbar_class=pbar_class)
 
 
 class SerialExecutor(Executor):

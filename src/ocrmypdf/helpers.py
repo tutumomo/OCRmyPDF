@@ -5,27 +5,35 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import multiprocessing
 import os
 import shutil
+import sys
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from decimal import Decimal
+from functools import cache
 from io import StringIO
 from math import isclose, isfinite
 from pathlib import Path
 from statistics import harmonic_mean
 from typing import (
+    TYPE_CHECKING,
     Any,
-    Callable,
     Generic,
     TypeVar,
 )
 
 import img2pdf
 import pikepdf
+
+from ocrmypdf._stream_check import check_streams
+
+if TYPE_CHECKING:
+    from _typeshed import StrOrBytesPath
 
 log = logging.getLogger(__name__)
 
@@ -136,11 +144,7 @@ class Resolution(Generic[T]):
         return self._isclose(self.x, other.x) and self._isclose(self.y, other.y)
 
 
-class NeverRaise(Exception):
-    """An exception that is never raised."""
-
-
-def safe_symlink(input_file: os.PathLike, soft_link_name: os.PathLike) -> None:
+def safe_symlink(input_file: StrOrBytesPath, soft_link_name: StrOrBytesPath) -> None:
     """Create a symbolic link at ``soft_link_name``, which references ``input_file``.
 
     Think of this as copying ``input_file`` to ``soft_link_name`` with less overhead.
@@ -149,11 +153,11 @@ def safe_symlink(input_file: os.PathLike, soft_link_name: os.PathLike) -> None:
     used since symlinks may require administrator privileges. An existing link at the
     destination is removed.
     """
-    input_file = os.fspath(input_file)
-    soft_link_name = os.fspath(soft_link_name)
+    input_path = Path(os.fsdecode(input_file))
+    soft_link_path = Path(os.fsdecode(soft_link_name))
 
     # Guard against soft linking to oneself
-    if input_file == soft_link_name:
+    if input_path == soft_link_path:
         log.warning(
             "No symbolic link created. You are using the original data directory "
             "as the working directory."
@@ -161,24 +165,24 @@ def safe_symlink(input_file: os.PathLike, soft_link_name: os.PathLike) -> None:
         return
 
     # Soft link already exists: delete for relink?
-    if os.path.lexists(soft_link_name):
+    if os.path.lexists(soft_link_path):
         # do not delete or overwrite real (non-soft link) file
-        if not os.path.islink(soft_link_name):
-            raise FileExistsError(f"{soft_link_name} exists and is not a link")
-        os.unlink(soft_link_name)
+        if not soft_link_path.is_symlink():
+            raise FileExistsError(f"{soft_link_path} exists and is not a link")
+        soft_link_path.unlink()
 
-    if not os.path.exists(input_file):
-        raise FileNotFoundError(f"trying to create a broken symlink to {input_file}")
+    if not input_path.exists():
+        raise FileNotFoundError(f"trying to create a broken symlink to {input_path}")
 
     if os.name == 'nt':
         # Don't actually use symlinks on Windows due to permission issues
-        shutil.copyfile(input_file, soft_link_name)
+        shutil.copyfile(input_path, soft_link_path)
         return
 
-    log.debug("os.symlink(%s, %s)", input_file, soft_link_name)
+    log.debug("os.symlink(%s, %s)", input_path, soft_link_path)
 
     # Create symbolic link using absolute path
-    os.symlink(os.path.abspath(input_file), soft_link_name)
+    soft_link_path.symlink_to(input_path.resolve())
 
 
 def samefile(file1: os.PathLike, file2: os.PathLike) -> bool:
@@ -189,7 +193,7 @@ def samefile(file1: os.PathLike, file2: os.PathLike) -> bool:
     if os.name == 'nt':
         return file1 == file2
     else:
-        return os.path.samefile(file1, file2)
+        return Path(file1).samefile(file2)
 
 
 def is_iterable_notstr(thing: Any) -> bool:
@@ -199,12 +203,12 @@ def is_iterable_notstr(thing: Any) -> bool:
 
 def monotonic(seq: Sequence) -> bool:
     """Does this sequence increase monotonically?"""
-    return all(b > a for a, b in zip(seq, seq[1:]))
+    return all(b > a for a, b in zip(seq, seq[1:], strict=False))
 
 
 def page_number(input_file: os.PathLike) -> int:
     """Get one-based page number implied by filename (000002.pdf -> 2)."""
-    return int(os.path.basename(os.fspath(input_file))[0:6])
+    return int(Path(input_file).name[0:6])
 
 
 def available_cpu_count() -> int:
@@ -219,7 +223,7 @@ def available_cpu_count() -> int:
     return 1
 
 
-def is_file_writable(test_file: os.PathLike) -> bool:
+def is_file_writable(test_file: StrOrBytesPath) -> bool:
     """Intentionally racy test if target is writable.
 
     We intend to write to the output file if and only if we succeed and
@@ -227,7 +231,7 @@ def is_file_writable(test_file: os.PathLike) -> bool:
     the location is writable.
     """
     try:
-        p = Path(test_file)
+        p = Path(os.fsdecode(test_file))
         if p.is_symlink():
             p = p.resolve(strict=False)
 
@@ -254,20 +258,41 @@ def is_file_writable(test_file: os.PathLike) -> bool:
         return False
 
 
-def check_pdf(input_file: Path) -> bool:
+class _DiscardingParser(pikepdf.StreamParser):
+    """Parse a content stream only to find syntax errors."""
+
+    def handle_object(self, *_args):
+        pass
+
+    def handle_eof(self):
+        pass
+
+
+def check_pdf(input_file: Path, progress: Callable[[int], None] | None = None) -> bool:
     """Check if a PDF complies with the PDF specification.
 
-    Checks for proper formatting and proper linearization. Uses pikepdf (which in
-    turn, uses QPDF) to perform the checks.
+    Checks that every stream can be decoded, that page content streams parse,
+    and that linearization, if present, is correct. Uses pikepdf (which in
+    turn, uses QPDF) and Pillow to perform the checks.
+
+    Args:
+        input_file: The PDF to check.
+        progress: Called with the percentage of objects checked so far.
     """
     try:
-        pdf = pikepdf.open(input_file)
+        pdf = pikepdf.open(input_file, conversion_mode='explicit')
     except pikepdf.PdfError as e:
         log.error(e)
         return False
     else:
         with pdf:
-            messages = pdf.check()
+            with warnings.catch_warnings():
+                warnings.filterwarnings('ignore', message=r'pikepdf.*JBIG2.*')
+                messages = check_streams(pdf, progress)
+                parser = _DiscardingParser()
+                for page in pdf.pages:
+                    page.parse_contents(parser)
+            messages.extend(f"WARNING: {w}" for w in pdf.get_warnings())
             success = True
             for msg in messages:
                 if 'error' in msg.lower():
@@ -295,9 +320,7 @@ def check_pdf(input_file: Path) -> bool:
                 if linearize_msgs:
                     log.warning(linearize_msgs)
 
-            if success and not linearize_msgs:
-                return True
-            return False
+            return bool(success and not linearize_msgs)
 
 
 def clamp(n: T, smallest: T, largest: T) -> T:
@@ -332,3 +355,52 @@ def pikepdf_enable_mmap() -> None:
         )
     except AttributeError:
         log.debug("pikepdf mmap not available")
+
+
+@cache
+def _malloc_trim() -> Callable[[int], int] | None:
+    """Resolve glibc's malloc_trim(), or None if this platform has no such thing."""
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        return ctypes.CDLL('libc.so.6', use_errno=False).malloc_trim
+    except (OSError, AttributeError):
+        return None  # not glibc, e.g. musl
+
+
+def release_free_memory() -> None:
+    """Return heap memory we have already freed to the operating system.
+
+    glibc raises its mmap threshold as it sees large blocks freed, so after the
+    first few pages the multi-megabyte buffers Pillow uses for page images come
+    from the heap rather than from mmap. free() then leaves them in the arena,
+    where they count against our resident set but are of no use to anyone else --
+    including the OCR engine subprocess we are about to run, whose own peak adds
+    to whatever we are still holding. Measured on a 34 megapixel page, this is
+    the difference between a 752 MB and a 490 MB peak for the process tree.
+
+    Does nothing on platforms without glibc.
+    """
+    trim = _malloc_trim()
+    if trim is not None:
+        trim(0)
+
+
+#: ``/Resources /XObject`` on a page or Form XObject. A PDF may legitimately
+#: omit either step, and a malformed one may store a non-dictionary at either;
+#: ``get_dict`` returns None for both.
+RESOURCES_XOBJECT = pikepdf.NamePath.Resources.XObject
+
+
+def running_in_docker() -> bool:
+    """Returns True if we seem to be running in a Docker container."""
+    return Path('/.dockerenv').exists()
+
+
+def running_in_snap() -> bool:
+    """Returns True if we seem to be running in a Snap container."""
+    try:
+        cgroup_text = Path('/proc/self/cgroup').read_text()
+        return 'snap.ocrmypdf' in cgroup_text
+    except FileNotFoundError:
+        return False

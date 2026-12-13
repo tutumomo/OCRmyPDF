@@ -4,7 +4,7 @@
 
 To quickly run tests where getting OCR output is not necessary.
 
-In 'hocr' mode, create a .hocr file that specifies no text found.
+In generate_hocr mode, create a .hocr file that specifies no text found.
 
 In 'pdf' mode, convert the image to PDF using another program.
 
@@ -70,12 +70,13 @@ class NoopOcrEngine(OcrEngine):
 
     @staticmethod
     def generate_hocr(input_file, output_hocr, output_text, options):
-        with Image.open(input_file) as im, open(
-            output_hocr, 'w', encoding='utf-8'
-        ) as f:
+        with (
+            Image.open(input_file) as im,
+            output_hocr.open('w', encoding='utf-8') as f,
+        ):
             w, h = im.size
             f.write(HOCR_TEMPLATE.format(str(w), str(h)))
-        with open(output_text, 'w') as f:
+        with output_text.open('w') as f:
             f.write('')
 
     @staticmethod

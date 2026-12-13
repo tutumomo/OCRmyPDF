@@ -6,13 +6,35 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
-from typing import Any, Callable, TypeVar
+import sys
+from collections.abc import Callable, Mapping
+from typing import Any, TypeVar
 
-from ocrmypdf._version import PROGRAM_NAME as _PROGRAM_NAME
+from ocrmypdf._defaults import DEFAULT_ROTATE_PAGES_THRESHOLD
+from ocrmypdf._defaults import PROGRAM_NAME as _PROGRAM_NAME
+from ocrmypdf._options import OcrOptions, ProcessingMode, TaggedPdfMode
+from ocrmypdf._plugin_manager import OcrmypdfPluginManager
+from ocrmypdf._stdoutprotect import write_to_real_stdout
 from ocrmypdf._version import __version__ as _VERSION
 
 T = TypeVar('T', int, float)
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    """An ArgumentParser whose standard output survives stdout protection.
+
+    ``run()`` installs stdout protection before it parses the command line, so
+    file descriptor 1 points at stderr by the time argparse prints anything.
+    ``--version`` and ``--help`` are the program's output and belong on
+    standard output, or ``ver=$(ocrmypdf --version)`` comes back empty. Errors
+    are unaffected: argparse already sends those to stderr.
+    """
+
+    def _print_message(self, message, file=None):
+        if message and file in (None, sys.stdout):
+            write_to_real_stdout(message)
+            return
+        super()._print_message(message, file)
 
 
 def numeric(basetype: Callable[[Any], T], min_: T | None = None, max_: T | None = None):
@@ -50,39 +72,6 @@ def str_to_int(mapping: Mapping[str, int]):
     return _str_to_int
 
 
-class ArgumentParser(argparse.ArgumentParser):
-    """Override parser's default behavior of calling sys.exit().
-
-    https://stackoverflow.com/questions/5943249/python-argparse-and-controlling-overriding-the-exit-status-code
-
-    OCRmyPDF began as a CLI but eventually acquired an API. The API works inside out,
-    by synthesizing a command line argument. So we subclass the standard parser with
-    one that doesn't call sys.exit(). Obviously this is not the ideal way to do things
-    but it works for us.
-    """
-
-    def __init__(self, *args, **kwargs):
-        """Initialize the parser."""
-        super().__init__(*args, **kwargs)
-        self._api_mode = False
-
-    def enable_api_mode(self):
-        """Enable API mode.
-
-        When set, the parser will not call sys.exit() on error. OCRmyPDF was originally
-        a command line program, but now it has an API. The API works by synthesizing
-        command line arguments.
-        """
-        self._api_mode = True
-
-    def error(self, message):
-        """Override the default argparse error behavior."""
-        if not self._api_mode:
-            super().error(message)
-            return
-        raise ValueError(message)
-
-
 class LanguageSetAction(argparse.Action):
     """Manages a list of languages."""
 
@@ -95,7 +84,7 @@ class LanguageSetAction(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         """Add a language to the set."""
         dest = getattr(namespace, self.dest)
-        if '+' in values:
+        if isinstance(values, str) and '+' in values:
             [dest.append(lang) for lang in values.split('+')]
         else:
             dest.append(values)
@@ -166,8 +155,9 @@ Online documentation is located at:
         'output_file',
         metavar="output_pdf",
         help="Output searchable PDF file (or '-' to write to standard output). "
-        "Existing files will be overwritten. If same as input file, the "
-        "input file will be updated only if processing is successful.",
+        "Existing files will be overwritten (use --no-overwrite to prevent this). "
+        "If same as input file, the input file will be updated only if "
+        "processing is successful.",
     )
     parser.add_argument(
         '-l',
@@ -188,16 +178,35 @@ Online documentation is located at:
     )
     parser.add_argument(
         '--output-type',
-        choices=['pdfa', 'pdf', 'pdfa-1', 'pdfa-2', 'pdfa-3', 'none'],
-        default='pdfa',
-        help="Choose output type. 'pdfa' creates a PDF/A-2b compliant file for "
-        "long term archiving (default, recommended) but may not suitable "
-        "for users who want their file altered as little as possible. 'pdfa' "
-        "also has problems with full Unicode text. 'pdf' minimizes changes "
-        "to the input file. 'pdf-a1' creates a "
-        "PDF/A1-b file. 'pdf-a2' is equivalent to 'pdfa'. 'pdf-a3' creates a "
-        "PDF/A3-b file. 'none' will produce no output, which may be helpful if "
-        "only the --sidecar is desired.",
+        choices=['auto', 'pdfa', 'pdf', 'pdfa-1', 'pdfa-2', 'pdfa-3', 'none'],
+        default='auto',
+        help="Choose output type. 'auto' (default) produces best-effort PDF/A: "
+        "OCRmyPDF adds the PDF/A declarations itself and checks the result with "
+        "pikepdf's PDF/A validator; if the file does not pass, it converts "
+        "with Ghostscript if installed, or else outputs a regular PDF. 'pdfa' "
+        "creates a PDF/A-2b compliant file for long term archiving the same "
+        "way, but requires Ghostscript for files that fail validation. See "
+        "--pdfa-backend to choose whether Ghostscript is used. 'pdf' "
+        "minimizes changes to the input file. 'pdfa-1' "
+        "creates a PDF/A-1b file. 'pdfa-2' is equivalent to 'pdfa'. 'pdfa-3' "
+        "creates a PDF/A-3b file. 'none' will produce no output, which may be "
+        "helpful if only the --sidecar is desired.",
+    )
+    parser.add_argument(
+        '--pdfa-backend',
+        choices=['auto', 'ghostscript', 'internal'],
+        default='auto',
+        help="Choose how PDF/A is produced. 'internal' repairs the file and "
+        "adds the PDF/A declarations with pikepdf, passing JPEG images "
+        "through unchanged, and checks the result with pikepdf's PDF/A "
+        "validator. 'ghostscript' converts the file with Ghostscript, "
+        "which re-encodes images and converts colours as needed. 'auto' (the "
+        "default) tries 'internal' first and uses Ghostscript if the validator "
+        "does not approve the result, or if a Ghostscript-only option such as "
+        "--pdfa-image-compression or --ghostscript-jpeg-quality is given. "
+        "With 'internal', a file the validator does not approve is an error "
+        "for the 'pdfa' output types, and becomes a regular PDF for "
+        "--output-type auto.",
     )
 
     # Use null string '\0' as sentinel to indicate the user supplied no argument,
@@ -216,6 +225,15 @@ Online documentation is located at:
         "If FILE is set to '-', the sidecar is written to stdout (a "
         "convenient way to preview OCR quality). The output file and sidecar "
         "may not both use stdout at the same time.",
+    )
+
+    parser.add_argument(
+        '-n',
+        '--no-overwrite',
+        action='store_true',
+        default=False,
+        help="If the output file already exists, exit with an error instead of "
+        "overwriting it.",
     )
 
     parser.add_argument(
@@ -337,11 +355,30 @@ Online documentation is located at:
 
     ocrsettings = parser.add_argument_group("OCR options", "Control how OCR is applied")
     ocrsettings.add_argument(
+        '-m',
+        '--mode',
+        choices=[mode.value for mode in ProcessingMode],
+        default=ProcessingMode.default.value,
+        help="Processing mode for pages with existing text. "
+        "'default' errors if text is found. "
+        "'force' rasterizes all content and runs OCR, keeping hyperlinks "
+        "(same as --force-ocr). "
+        "'force-ocr-no-links' is like 'force' but also discards hyperlinks. "
+        "'skip' skips pages with existing text (same as --skip-text). "
+        "'redo' re-OCRs pages, replacing old invisible text (same as --redo-ocr). "
+        "'strip' removes the invisible OCR text layer without rasterizing or "
+        "running OCR, producing a smaller file; only text drawn as invisible "
+        "(render mode 3) is removed, so text from some OCR engines cannot be "
+        "removed this way.",
+    )
+    # Legacy flags for backward compatibility - these set the mode internally
+    ocrsettings.add_argument(
         '-f',
         '--force-ocr',
         action='store_true',
         help="Rasterize any text or vector objects on each page, apply OCR, and "
-        "save the rastered output (this rewrites the PDF)",
+        "save the rastered output (this rewrites the PDF). Hyperlinks are kept. "
+        "Equivalent to --mode force.",
     )
     ocrsettings.add_argument(
         '-s',
@@ -349,7 +386,8 @@ Online documentation is located at:
         action='store_true',
         help="Skip OCR on any pages that already contain text, but include the "
         "page in final output; useful for PDFs that contain a mix of "
-        "images, text pages, and/or previously OCRed pages",
+        "images, text pages, and/or previously OCRed pages. "
+        "Equivalent to --mode skip.",
     )
     ocrsettings.add_argument(
         '--redo-ocr',
@@ -357,11 +395,12 @@ Online documentation is located at:
         help="Attempt to detect and remove the hidden OCR layer from files that "
         "were previously OCRed with OCRmyPDF or another program. Apply OCR "
         "to text found in raster images. Existing visible text objects will "
-        "not be changed. If there is no existing OCR, OCR will be added.",
+        "not be changed. If there is no existing OCR, OCR will be added. "
+        "Equivalent to --mode redo.",
     )
     ocrsettings.add_argument(
         '--skip-big',
-        type=numeric(float, 0, 5000),
+        type=numeric(float, 0.0, 5000.0),
         metavar='MPixels',
         help="Skip OCR on pages larger than the specified amount of megapixels, "
         "but include skipped pages in final output",
@@ -373,6 +412,14 @@ Online documentation is located at:
         "signature. This option allows OCR to proceed, but the digital signature "
         "will be invalidated.",
     )
+    ocrsettings.add_argument(
+        '--tagged-pdf-mode',
+        choices=[mode.value for mode in TaggedPdfMode],
+        default=TaggedPdfMode.default.value,
+        help="Control behavior when a Tagged PDF is encountered. "
+        "'default' errors if --mode is default, otherwise warns. "
+        "'ignore' always warns but continues processing.",
+    )
 
     advanced = parser.add_argument_group(
         "Advanced", "Advanced options to control OCRmyPDF"
@@ -382,36 +429,76 @@ Online documentation is located at:
         type=str,
         help=(
             "Limit OCR to the specified pages (ranges or comma separated), "
-            "skipping others"
+            "skipping others. The token 'end' is an alias for the last page, "
+            "so e.g. '3-end' OCRs from page 3 to the last page."
         ),
     )
     advanced.add_argument(
         '--max-image-mpixels',
         action='store',
-        type=numeric(float, 0),
+        type=numeric(float, 0.0),
         metavar='MPixels',
-        help="Set maximum number of pixels to unpack before treating an image as a "
+        help="Set maximum number of megapixels to unpack before treating an image as a "
         "decompression bomb",
         default=250.0,
     )
     advanced.add_argument(
+        '--max-ocr-image-mpixels',
+        action='store',
+        type=numeric(float, 0.0),
+        metavar='MPixels',
+        help="Downsample the image sent to OCR when it exceeds this many "
+        "megapixels, to bound the memory each page needs. The visible page is "
+        "never downsampled, so this trades OCR accuracy on very high resolution "
+        "scans for a predictable memory ceiling. Peak memory is roughly "
+        "(--jobs) x 16 bytes x (megapixels of the largest page). By default "
+        "OCR runs at the full resolution of the page.",
+        default=None,
+    )
+    advanced.add_argument(
         '--pdf-renderer',
-        choices=['auto', 'hocr', 'sandwich', 'hocrdebug'],
+        choices=['auto', 'hocr', 'sandwich', 'hocrdebug', 'fpdf2'],
         default='auto',
-        help="Choose OCR PDF renderer - the default option is to let OCRmyPDF "
-        "choose.  See documentation for discussion.",
+        help="Choose OCR PDF renderer. 'auto' (recommended) uses fpdf2, which "
+        "provides full international language support including RTL scripts, "
+        "proper text positioning, and invisible text that becomes visible when "
+        "selected. 'sandwich' renders text as a background layer. Legacy 'hocr' "
+        "and 'hocrdebug' options are deprecated and will use fpdf2.",
+    )
+    advanced.add_argument(
+        '--ocr-engine',
+        choices=['auto', 'tesseract', 'rapidocr', 'none'],
+        default='auto',
+        help="OCR engine to use. 'auto' (default) selects the best available engine. "
+        "'tesseract' uses Tesseract OCR. "
+        "'rapidocr' uses RapidOCR (PP-OCR models on ONNX Runtime; requires "
+        "installing ocrmypdf[rapidocr]). "
+        "'none' skips OCR entirely, useful for PDF/A conversion or image processing "
+        "without text recognition.",
+    )
+    advanced.add_argument(
+        '--rasterizer',
+        choices=['auto', 'ghostscript', 'pypdfium'],
+        default='auto',
+        help="Choose PDF page rasterizer. 'auto' (the default) prefers pypdfium2 "
+        "when the pypdfium2 package is installed, falling back to Ghostscript "
+        "otherwise. pypdfium2 anti-aliases page content and generally produces "
+        "better input for OCR than Ghostscript 10.x, which can render aliased "
+        "glyphs that OCR misreads as extra word breaks. 'pypdfium' forces the "
+        "pypdfium2 rasterizer (requires the pypdfium2 package); 'ghostscript' "
+        "forces the traditional Ghostscript rasterizer.",
     )
     advanced.add_argument(
         '--rotate-pages-threshold',
-        default=14.0,
-        type=numeric(float, 0, 1000),
+        default=DEFAULT_ROTATE_PAGES_THRESHOLD,
+        type=numeric(float, 0.0, 1000.0),
         metavar='CONFIDENCE',
         help="Only rotate pages when confidence is above this value (arbitrary "
         "units reported by tesseract)",
     )
     advanced.add_argument(
         '--fast-web-view',
-        type=numeric(float, 0),
+        type=numeric(float, 0.0),
         default=1.0,
         metavar="MEGABYTES",
         help="If the size of file is more than this threshold (in MB), then "
@@ -464,3 +551,73 @@ plugins_only_parser.add_argument(
     default=[],
     help="Name of plugin to import.",
 )
+
+
+def namespace_to_options(ns) -> OcrOptions:
+    """Convert argparse.Namespace to OcrOptions.
+
+    This function encapsulates CLI-specific knowledge of how command line
+    arguments map to our internal options model.
+    """
+    # Extract known fields
+    known_fields = {}
+    extra_attrs = {}
+
+    # Legacy boolean flags that map to mode - handled by OcrOptions model validator
+    legacy_mode_flags = {'force_ocr', 'skip_text', 'redo_ocr'}
+
+    for key, value in vars(ns).items():
+        if key in OcrOptions.model_fields:
+            known_fields[key] = value
+        elif key in legacy_mode_flags:
+            # Pass legacy flags to OcrOptions for conversion to mode
+            known_fields[key] = value
+        else:
+            extra_attrs[key] = value
+
+    # Handle special cases for hOCR API
+    if 'output_folder' in extra_attrs and 'output_file' not in known_fields:
+        known_fields['output_file'] = '/dev/null'  # Placeholder
+
+    # Handle case where input_file is missing (e.g., in _hocr_to_ocr_pdf)
+    if 'work_folder' in extra_attrs and 'input_file' not in known_fields:
+        known_fields['input_file'] = '/dev/null'  # Placeholder
+
+    instance = OcrOptions(**known_fields)
+    instance.extra_attrs = extra_attrs
+    return instance
+
+
+def get_options_and_plugins(
+    args=None,
+) -> tuple[OcrOptions, OcrmypdfPluginManager]:
+    """Parse command line arguments and return OcrOptions and plugin manager.
+
+    This is the main entry point for CLI argument processing. It handles
+    plugin discovery, argument parsing, and conversion to our internal
+    options model.
+
+    Args:
+        args: Command line arguments. If None, uses sys.argv.
+
+    Returns:
+        Tuple of (OcrOptions, PluginManager)
+    """
+    # Import here to avoid circular imports
+    from ocrmypdf.api import _install_plugins
+
+    # First pass: get plugins so we can register their options
+    pre_options, _unused = plugins_only_parser.parse_known_args(args=args)
+
+    # Install plugins and let them add their options. This mutates interpreter
+    # global state, so it runs under the same lock the public API uses.
+    parser = get_parser()
+    plugin_manager = _install_plugins(pre_options.plugins, parser=parser)
+
+    # Parse all arguments
+    namespace = parser.parse_args(args=args)
+
+    # Convert to OcrOptions
+    options = namespace_to_options(namespace)
+
+    return options, plugin_manager

@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -13,8 +14,7 @@ import pytest
 from packaging.version import Version
 
 from ocrmypdf import helpers
-
-from .conftest import running_in_docker
+from ocrmypdf.helpers import running_in_docker
 
 needs_symlink = pytest.mark.skipif(os.name == 'nt', reason='needs posix symlink')
 windows_only = pytest.mark.skipif(os.name != 'nt', reason="Windows test")
@@ -122,8 +122,33 @@ def test_shim_paths(tmp_path):
     results = result_str.split(os.pathsep)
     assert results[0] == str(syspath), results
     assert results[-3].endswith('tesseract-ocr'), results
-    assert results[-2].endswith(os.path.join('gs9.52.3', 'bin')), results
-    assert results[-1].endswith(os.path.join('gs', '9.51', 'bin')), results
+    assert results[-2].endswith(str(Path('gs9.52.3', 'bin'))), results
+    assert results[-1].endswith(str(Path('gs', '9.51', 'bin'))), results
+
+
+@windows_only
+def test_shim_paths_missing_locations_are_not_warnings(tmp_path, caplog):
+    """Searching for programs that aren't installed must not warn the user.
+
+    Most of the locations searched won't exist on any given machine, so failing
+    to find one is normal and must not be reported above debug level.
+    See discussion #1671.
+    """
+    # pylint: disable=import-outside-toplevel
+    from ocrmypdf.subprocess._windows import shim_env_path
+
+    env = {'PROGRAMFILES': str(tmp_path / 'does not exist'), 'PATH': str(tmp_path)}
+
+    with caplog.at_level(logging.DEBUG, logger='ocrmypdf.subprocess._windows'):
+        shim_env_path(env=env)
+
+    assert not [rec for rec in caplog.records if rec.levelno > logging.DEBUG], (
+        "searching for uninstalled programs should only produce debug messages"
+    )
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert any('does not exist' in msg for msg in messages), (
+        f"debug message should name the location that was searched: {messages}"
+    )
 
 
 def test_resolution():
@@ -135,3 +160,51 @@ def test_resolution():
     assert dpi_100 == Resolution(100, 100)
     assert str(dpi_100) != str(dpi_200)
     assert dpi_100.take_max([200, 300], [400]) == Resolution(300, 400)
+
+
+def test_release_free_memory_is_harmless():
+    # Whether or not this platform has glibc, calling it must always be safe.
+    helpers.release_free_memory()
+    helpers.release_free_memory()
+
+
+def test_release_free_memory_no_op_without_glibc(monkeypatch):
+    monkeypatch.setattr(helpers, '_malloc_trim', lambda: None)
+    helpers.release_free_memory()
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason="glibc only")
+def test_release_free_memory_calls_malloc_trim(monkeypatch):
+    calls = []
+    monkeypatch.setattr(helpers, '_malloc_trim', lambda: calls.append)
+    helpers.release_free_memory()
+    assert calls == [0], "malloc_trim must be called with a zero pad argument"
+
+
+@pytest.fixture
+def uncached_malloc_trim():
+    """_malloc_trim() memoizes its answer; let each test resolve it afresh."""
+    helpers._malloc_trim.cache_clear()
+    yield
+    helpers._malloc_trim.cache_clear()
+
+
+def test_malloc_trim_absent_off_linux(monkeypatch, uncached_malloc_trim):
+    monkeypatch.setattr(helpers.sys, 'platform', 'win32')
+    assert helpers._malloc_trim() is None
+
+
+def test_malloc_trim_absent_without_glibc(monkeypatch, uncached_malloc_trim):
+    """Musl and friends have no libc.so.6 to load."""
+    monkeypatch.setattr(helpers.sys, 'platform', 'linux')
+
+    def no_libc(*args, **kwargs):
+        raise OSError("libc.so.6: cannot open shared object file")
+
+    monkeypatch.setattr(helpers.ctypes, 'CDLL', no_libc)
+    assert helpers._malloc_trim() is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason="glibc only")
+def test_malloc_trim_found_on_glibc(uncached_malloc_trim):
+    assert callable(helpers._malloc_trim())

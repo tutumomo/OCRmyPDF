@@ -1,8 +1,27 @@
 # SPDX-FileCopyrightText: 2022 James R. Barlow
 # SPDX-License-Identifier: MPL-2.0
 
-"""Post-processing image optimization of OCR PDFs."""
+"""Post-processing image optimization of OCR PDFs.
 
+This module concerns itself only with recoding image data in ways that a PDF
+writer will not do on its own: quantizing PNGs, re-encoding JPEGs, and
+converting bitonal images to JBIG2. Plain stream compression is deliberately
+left to :meth:`pikepdf.Pdf.save`, which OCRmyPDF always calls with
+``compress_streams=True``. Verified against pikepdf 10.11 / qpdf 12.3, saving
+that way will:
+
+- Flate-compress a stream that has no ``/Filter`` at all.
+- Re-encode ``/LZWDecode`` and ``/ASCIIHexDecode`` as ``/FlateDecode``.
+
+The exception is ``/RunLengthDecode``, which qpdf treats as an image filter
+rather than a general-purpose one and leaves alone at the decode levels
+OCRmyPDF uses (the default, and ``generalized`` for PDF/A-1). It would be
+converted at ``StreamDecodeLevel.specialized`` or above.
+
+This matters when driving this module directly rather than through the OCR
+pipeline - see :func:`main` - because the saving step is what performs that
+part of the optimization.
+"""
 
 from __future__ import annotations
 
@@ -10,39 +29,51 @@ import logging
 import sys
 import tempfile
 import threading
-from collections import defaultdict
-from collections.abc import Iterator, MutableSet, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableSet, Sequence
+from dataclasses import dataclass
 from os import fspath
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, NewType
-from warnings import warn
-from zlib import compress
+from struct import pack as struct_pack
+from typing import Any, NamedTuple, NewType, cast
+from zlib import compress, crc32
 
 import img2pdf
 from pikepdf import (
+    Array,
     Dictionary,
     Name,
-    Object,
+    NamePath,
     ObjectStreamMode,
     Pdf,
     PdfError,
     PdfImage,
     Stream,
     UnsupportedImageTypeError,
+    as_decimal,
+    as_int,
 )
+from pikepdf.models.image import HifiPrintImageNotTranscodableError
 from PIL import Image
 
 from ocrmypdf._concurrent import Executor, SerialExecutor
-from ocrmypdf._exec import jbig2enc, pngquant
+from ocrmypdf._exec import ghostscript, jbig2enc, pngquant
 from ocrmypdf._jobcontext import PdfContext
 from ocrmypdf._progressbar import ProgressBar
 from ocrmypdf.exceptions import OutputFileAccessError
-from ocrmypdf.helpers import IMG2PDF_KWARGS, safe_symlink
+from ocrmypdf.helpers import (
+    IMG2PDF_KWARGS,
+    safe_symlink,
+)
 
 log = logging.getLogger(__name__)
 
+#: An image's soft mask carries a pre-blending matte, which rules the image
+#: out of optimization (gh #1536).
+SMASK_MATTE = NamePath.SMask.Matte
+
 DEFAULT_JPEG_QUALITY = 75
 DEFAULT_PNG_QUALITY = 70
+FLATE_JPEG_THRESHOLD = 10000
 
 
 Xref = NewType('Xref', int)
@@ -70,20 +101,58 @@ def jpg_name(root: Path, xref: Xref) -> Path:
     return img_name(root, xref, '.jpg')
 
 
+def _filter_parameter(decode_parms: Any, key: Name, default: int) -> int | None:
+    """Read an integer parameter of a stream filter, or None if it is unknown.
+
+    ISO 32000-2 types each filter parameter read here as an integer. Missing
+    decode parameters, a null in a /DecodeParms array, and a missing or null
+    entry all mean the filter uses the default (7.3.8.2, 7.3.9). The standard
+    defines no meaning for a value of any other type, so the encoding is
+    unknown; callers leave such images alone. A Real that spells an integer
+    is taken as that integer, but a fractional one is not truncated, since
+    truncation can change the sign that /K depends on.
+    """
+    if decode_parms is None:
+        return default
+    if not isinstance(decode_parms, Dictionary | dict):
+        return None
+    value = decode_parms.get(key)
+    if value is None:
+        return default
+    if (integer := as_int(value)) is not None:
+        return integer
+    real = as_decimal(value)
+    if real is not None and real == real.to_integral_value():
+        return int(real)
+    return None
+
+
 def extract_image_filter(
     image: Stream, xref: Xref
-) -> tuple[PdfImage, tuple[Name, Object]] | None:
+) -> tuple[PdfImage, tuple[str, Any]] | None:
     """Determine if an image is extractable."""
-    if image.Subtype != Name.Image:
+    if image.get(Name.Subtype) != Name.Image:
         return None
-    if image.Length < 100:
+    # A malformed PDF may omit these or store them as the wrong type, in which
+    # case get_int yields 0 and the image is skipped.
+    if image.get_int(Name.Length, 0, coerce=True) < 100:
         log.debug(f"xref {xref}: skipping image with small stream size")
         return None
-    if image.Width < 8 or image.Height < 8:  # Issue 732
+    if (
+        image.get_int(Name.Width, 0, coerce=True) < 8
+        or image.get_int(Name.Height, 0, coerce=True) < 8
+    ):  # Issue 732
         log.debug(f"xref {xref}: skipping image with unusually small dimensions")
         return None
 
     pim = PdfImage(image)
+
+    if not pim.filter_decodeparms:
+        # An uncompressed image. There is no filter to reason about, and no need
+        # to build one: saving the PDF with compress_streams=True Flate-encodes
+        # any stream that lacks a filter. See the module docstring.
+        log.debug(f"xref {xref}: skipping image with no compression filter")
+        return None
 
     if len(pim.filter_decodeparms) > 1:
         first_filtdp = pim.filter_decodeparms[0]
@@ -91,7 +160,7 @@ def extract_image_filter(
         if (
             len(pim.filter_decodeparms) == 2
             and first_filtdp[0] == Name.FlateDecode
-            and first_filtdp[1].get(Name.Predictor, 1) == 1
+            and _filter_parameter(first_filtdp[1], Name.Predictor, 1) == 1
             and second_filtdp[0] == Name.DCTDecode
             and not second_filtdp[1]
         ):
@@ -114,13 +183,25 @@ def extract_image_filter(
         log.debug(f"xref {xref}: skipping JPEG2000 image")
         return None  # Don't do JPEG2000
 
-    if filtdp[0] == Name.CCITTFaxDecode and filtdp[1].get('/K', 0) >= 0:
-        log.debug(f"xref {xref}: skipping CCITT Group 3 image")
-        return None  # pikepdf doesn't support Group 3 yet
+    if filtdp[0] == Name.CCITTFaxDecode:
+        k = _filter_parameter(filtdp[1], Name.K, 0)
+        if k is None:
+            log.debug(f"xref {xref}: skipping CCITT image with malformed /K")
+            return None
+        if k >= 0:
+            log.debug(f"xref {xref}: skipping CCITT Group 3 image")
+            return None  # pikepdf doesn't support Group 3 yet
 
     if Name.Decode in image:
         log.debug(f"xref {xref}: skipping image with Decode table")
         return None  # Don't mess with custom Decode tables
+    if image.get(SMASK_MATTE) is not None:
+        # https://github.com/ocrmypdf/OCRmyPDF/issues/1536
+        # Do not attempt to optimize images that have a SMask with a Matte.
+        # That means alpha channel pre-blending is used, and we're not prepared
+        # to deal with the complexities of that.
+        log.debug(f"xref {xref}: skipping image whose SMask has Matte")
+        return None
 
     return pim, filtdp
 
@@ -154,7 +235,17 @@ def extract_image_jbig2(
                 imgname = root / f'{xref:08d}'
                 with imgname.open('wb') as f:
                     ext = pim.extract_to(stream=f)
-                imgname.rename(imgname.with_suffix(ext))
+                # Rename the file so it has .prejbig2.ext extension
+                # Making it unique avoids problems with Windows if the
+                # same image is extracted multiple times
+                imgname.rename(imgname.with_suffix(".prejbig2" + ext))
+            except NotImplementedError as e:
+                if '/Decode' in str(e):
+                    log.debug(
+                        f"xref {xref}: skipping image with unsupported Decode table"
+                    )
+                    return None
+                raise
             except UnsupportedImageTypeError:
                 return None
             finally:
@@ -163,8 +254,114 @@ def extract_image_jbig2(
                     pim.obj.ColorSpace = colorspace
                 else:
                     del pim.obj.ColorSpace
-            return XrefExt(xref, ext)
+            return XrefExt(xref, ".prejbig2" + ext)
     return None
+
+
+# PNG colour types, and the component count each implies, for the PDF
+# colorspaces that map onto them directly. PNG has no notion of calibration, and
+# neither does the Pillow path we are replacing, so /CalRGB and /CalGray are
+# treated as their device equivalents.
+_PNG_COLOR_TYPE_GRAY = 0
+_PNG_COLOR_TYPE_RGB = 2
+_PNG_COLOR_TYPES: dict[str, tuple[int, int]] = {
+    '/DeviceGray': (_PNG_COLOR_TYPE_GRAY, 1),
+    '/CalGray': (_PNG_COLOR_TYPE_GRAY, 1),
+    '/DeviceRGB': (_PNG_COLOR_TYPE_RGB, 3),
+    '/CalRGB': (_PNG_COLOR_TYPE_RGB, 3),
+}
+
+# Bit depths each PNG colour type permits. Greyscale accepts sub-byte depths;
+# truecolour does not.
+_PNG_BIT_DEPTHS: dict[int, frozenset[int]] = {
+    _PNG_COLOR_TYPE_GRAY: frozenset({1, 2, 4, 8, 16}),
+    _PNG_COLOR_TYPE_RGB: frozenset({8, 16}),
+}
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    """Frame one PNG chunk: length, type, payload, CRC of type and payload."""
+    return (
+        struct_pack('>I', len(data)) + tag + data + struct_pack('>I', crc32(tag + data))
+    )
+
+
+def png_from_flate_predictor(pim: PdfImage, image: Stream) -> bytes | None:
+    """Repackage a Flate-compressed image as PNG without recoding the pixels.
+
+    PDF predictors 10 to 15 are the PNG filtering algorithm, so an image stored
+    as ``/FlateDecode`` with one of them already holds precisely what a PNG
+    ``IDAT`` chunk holds: zlib-compressed scanlines, each prefixed by its filter
+    type byte. Such an image becomes a PNG by wrapping the stream in a header
+    and trailer, skipping the inflate, unfilter, refilter and deflate that
+    decoding to a Pillow image and saving it would perform. On a large image
+    that round trip costs seconds.
+
+    Returns None if the image is not in a directly repackageable form, in which
+    case the caller must fall back to decoding it.
+    """
+    if len(pim.filter_decodeparms) != 1:
+        return None  # Cascaded filters: the Flate layer is not the pixel data
+    filter_, decode_parms = pim.filter_decodeparms[0]
+    if filter_ != Name.FlateDecode:
+        return None
+    predictor = _filter_parameter(decode_parms, Name.Predictor, 1)
+    if predictor is None or predictor < 10:
+        return None  # Not PNG-filtered, so scanlines lack a filter type byte
+
+    colorspace = pim.colorspace
+    if colorspace is None:
+        return None
+    try:
+        color_type, colors = _PNG_COLOR_TYPES[colorspace]
+    except KeyError:
+        return None
+
+    bit_depth = pim.bits_per_component
+    if bit_depth not in _PNG_BIT_DEPTHS[color_type]:
+        return None
+
+    # The predictor was applied to the layout these parameters describe. If they
+    # disagree with the image itself, the stream is not the image's scanlines.
+    if (
+        _filter_parameter(decode_parms, Name.Colors, 1) != colors
+        or _filter_parameter(decode_parms, Name.BitsPerComponent, 8) != bit_depth
+        or _filter_parameter(decode_parms, Name.Columns, 1) != pim.width
+    ):
+        return None
+
+    if Name.Decode in image:
+        return None  # Remapped sample values; PNG has no equivalent
+
+    header = struct_pack(
+        '>IIBBBBB',
+        pim.width,
+        pim.height,
+        bit_depth,
+        color_type,
+        0,  # compression method: deflate, the only one PNG defines
+        0,  # filter method: adaptive, which is what the PDF predictor applied
+        0,  # interlace method: none
+    )
+    return (
+        b'\x89PNG\r\n\x1a\n'
+        + _png_chunk(b'IHDR', header)
+        + _png_chunk(b'IDAT', bytes(image.read_raw_bytes()))
+        + _png_chunk(b'IEND', b'')
+    )
+
+
+def _should_optimize_jpeg(options, filtdp):
+    if options.optimize >= 2:
+        return True
+    # Ghostscript 10.6.x truncates JPEG passthrough data, so at lower optimization
+    # levels we re-encode the JPEG to obtain an intact one, accepting the quality
+    # loss as the lesser evil. Only worth doing when an affected Ghostscript
+    # actually produced this file - other Ghostscript versions, and paths that
+    # bypass Ghostscript entirely, would pay the quality loss for nothing.
+    return ghostscript.jpeg_truncation_bug() and bool(
+        options.extra_attrs.get(ghostscript.GS_GENERATED_PDFA)
+    )
 
 
 def extract_image_generic(
@@ -177,24 +374,23 @@ def extract_image_generic(
     pim, filtdp = result
 
     # Don't try to PNG-optimize 1bpp images, since JBIG2 does it better.
+    # extract_image_jbig2() takes them, including those in an ICC-based
+    # colorspace, whose profile it neutralizes before extracting.
     if pim.bits_per_component == 1:
         return None
 
-    if filtdp[0] == Name.DCTDecode and options.optimize >= 2:
-        # This is a simple heuristic derived from some training data, that has
-        # about a 70% chance of guessing whether the JPEG is high quality,
-        # and possibly recompressible, or not. The number itself doesn't mean
-        # anything.
-        # bytes_per_pixel = int(raw_jpeg.Length) / (w * h)
-        # jpeg_quality_estimate = 117.0 * (bytes_per_pixel ** 0.213)
-        # if jpeg_quality_estimate < 65:
-        #     return None
+    if filtdp[0] == Name.DCTDecode:
+        if not _should_optimize_jpeg(options, filtdp):
+            # Leave it alone. Re-encoding a JPEG as a PNG throws away its
+            # compression for no gain, and hands it to the lossy quantization
+            # that transcode_pngs() applies.
+            return None
         try:
             imgname = root / f'{xref:08d}'
             with imgname.open('wb') as f:
                 ext = pim.extract_to(stream=f)
             imgname.rename(imgname.with_suffix(ext))
-        except UnsupportedImageTypeError:
+        except (UnsupportedImageTypeError, HifiPrintImageNotTranscodableError):
             return None
         return XrefExt(xref, ext)
     elif (
@@ -207,86 +403,68 @@ def extract_image_generic(
         pim.as_pil_image().save(png_name(root, xref))
         return XrefExt(xref, '.png')
     elif not pim.indexed and pim.colorspace in pim.SIMPLE_COLORSPACES:
-        # An optimization opportunity here, not currently taken, is directly
-        # generating a PNG from compressed data
+        png = png_from_flate_predictor(pim, image)
+        if png is not None:
+            png_name(root, xref).write_bytes(png)
+            return XrefExt(xref, '.png')
         try:
             pim.as_pil_image().save(png_name(root, xref))
         except NotImplementedError:
             log.warning("PDF contains an atypical image that cannot be optimized.")
             return None
         return XrefExt(xref, '.png')
-    elif (
-        not pim.indexed
-        and pim.colorspace == Name.ICCBased
-        and pim.bits_per_component == 1
-        and not options.jbig2_lossy
-    ):
-        # We can losslessly optimize 1-bit images to CCITT or JBIG2 without
-        # paying any attention to the ICC profile, provided we're not doing
-        # lossy JBIG2
-        pim.as_pil_image().save(png_name(root, xref))
-        return XrefExt(xref, '.png')
 
     return None
 
 
-def _find_image_xrefs_container(
-    pdf: Pdf,
-    container: Object,
-    pageno: int,
-    include_xrefs: MutableSet[Xref],
-    exclude_xrefs: MutableSet[Xref],
-    pageno_for_xref: dict[Xref, int],
-    depth: int = 0,
-):
-    """Find all image XRefs or Form XObject and add to the include/exclude sets."""
-    if depth > 10:
-        log.warning("Recursion depth exceeded in _find_image_xrefs_page")
-        return
-    try:
-        xobjs = container.Resources.XObject
-    except AttributeError:
-        return
-    for _imname, image in dict(xobjs).items():
-        if image.objgen[1] != 0:
-            continue  # Ignore images in an incremental PDF
-        if Name.Subtype in image and image.Subtype == Name.Form:
-            # Recurse into Form XObjects
-            log.debug(f"Recursing into Form XObject {_imname} in page {pageno}")
-            _find_image_xrefs_container(
-                pdf,
-                image,
-                pageno,
-                include_xrefs,
-                exclude_xrefs,
-                pageno_for_xref,
-                depth + 1,
-            )
-            continue
-        xref = Xref(image.objgen[0])
-        if Name.SMask in image:
-            # Ignore soft masks
-            smask_xref = Xref(image.SMask.objgen[0])
-            exclude_xrefs.add(smask_xref)
-            log.debug(f"xref {smask_xref}: skipping image because it is an SMask")
-        include_xrefs.add(xref)
-        log.debug(f"xref {xref}: treating as an optimization candidate")
-        if xref not in pageno_for_xref:
-            pageno_for_xref[xref] = pageno
+@dataclass(frozen=True, slots=True)
+class _ImageXrefs:
+    """The images to consider optimizing, and where each is first used."""
+
+    working_xrefs: frozenset[Xref]
+    pageno_for_xref: Mapping[Xref, int]
 
 
-def _find_image_xrefs(pdf: Pdf):
+def _find_image_xrefs(pdf: Pdf) -> _ImageXrefs:
+    """Find the xrefs of the images that pages and their Form XObjects use.
+
+    Returns the xrefs of the images to consider for optimization, and the
+    number of the first page each is used on.
+    """
     include_xrefs: MutableSet[Xref] = set()
     exclude_xrefs: MutableSet[Xref] = set()
     pageno_for_xref: dict[Xref, int] = {}
+    pagenos = {page.obj.objgen: pageno for pageno, page in enumerate(pdf.pages)}
 
-    for pageno, page in enumerate(pdf.pages):
-        _find_image_xrefs_container(
-            pdf, page.obj, pageno, include_xrefs, exclude_xrefs, pageno_for_xref
-        )
+    # Form XObjects may refer to themselves or to each other in a cycle, and
+    # commonly share one /Resources. content_scopes reports each page and each
+    # Form XObject once for the document, however it is reached (issue #1321).
+    for scope in pdf.content_scopes(kinds=('page', 'form')):
+        if scope.resources is None or scope.page is None:
+            continue
+        pageno = pagenos[scope.page.obj.objgen]
+        for image in (scope.resources.get_dict(Name.XObject) or {}).values():
+            if image.objgen[1] != 0:
+                continue  # Ignore images in an incremental PDF
+            xref = Xref(image.objgen[0])
+            if xref in include_xrefs or xref in exclude_xrefs:
+                continue  # Already processed
+            if Name.Subtype in image and image.Subtype == Name.Form:
+                continue  # Reported as a scope of its own
+            if Name.SMask in image:
+                # Ignore soft masks
+                smask_xref = Xref(image.SMask.objgen[0])
+                exclude_xrefs.add(smask_xref)
+                log.debug(f"xref {smask_xref}: skipping image because it is an SMask")
+            include_xrefs.add(xref)
+            log.debug(f"xref {xref}: treating as an optimization candidate")
+            if xref not in pageno_for_xref:
+                pageno_for_xref[xref] = pageno
 
-    working_xrefs = include_xrefs - exclude_xrefs
-    return working_xrefs, pageno_for_xref
+    return _ImageXrefs(
+        working_xrefs=frozenset(include_xrefs - exclude_xrefs),
+        pageno_for_xref=pageno_for_xref,
+    )
 
 
 def extract_images(
@@ -302,25 +480,34 @@ def extract_images(
     Record the page number on which an image is first used, since images may be
     used on multiple pages (or multiple times on the same page).
 
-    Current we do not check Form XObjects or other objects that may contain
-    images, and we don't evaluate alternate images or thumbnails.
+    Images in Form XObjects are included. We do not check other objects that
+    may contain images, such as tiling patterns, and we don't evaluate
+    alternate images or thumbnails (elsewhere discarded).
 
     extract_fn must decide if wants to extract the image in this context. If
     it does a tuple should be returned: (xref, ext) where .ext is the file
     extension. extract_fn must also extract the file it finds interesting.
     """
     errors = 0
-    working_xrefs, pageno_for_xref = _find_image_xrefs(pdf)
-    for xref in working_xrefs:
+    image_xrefs = _find_image_xrefs(pdf)
+    pageno_for_xref = image_xrefs.pageno_for_xref
+    for xref in image_xrefs.working_xrefs:
         image = pdf.get_object((xref, 0))
         try:
             result = extract_fn(
                 pdf=pdf, root=root, image=image, xref=xref, options=options
             )
         except Exception:  # pylint: disable=broad-except
-            log.exception(
-                f"xref {xref}: While extracting this image, an error occurred"
+            # Optimization is best-effort: an image we cannot process is simply
+            # left unchanged in the output, which remains valid. Report this as
+            # a concise warning rather than an alarming traceback (issue #846);
+            # the full detail is still available at debug verbosity.
+            log.warning(
+                f"xref {xref}: this image could not be processed by the "
+                "optimizer and was left unchanged. The output file is still "
+                "valid."
             )
+            log.debug(f"xref {xref}: image optimization error detail", exc_info=True)
             errors += 1
         else:
             if result:
@@ -344,122 +531,97 @@ def extract_images_generic(
     return jpegs, pngs
 
 
-def extract_images_jbig2(pdf: Pdf, root: Path, options) -> dict[int, list[XrefExt]]:
+def extract_images_jbig2(pdf: Pdf, root: Path, options) -> list[XrefExt]:
     """Extract any bitonal image that we think we can improve as JBIG2."""
-    jbig2_groups = defaultdict(list)
-    for pageno, xref_ext in extract_images(pdf, root, options, extract_image_jbig2):
-        group = pageno // options.jbig2_page_group_size
-        jbig2_groups[group].append(xref_ext)
+    jbig2_images = []
+    for _pageno, xref_ext in extract_images(pdf, root, options, extract_image_jbig2):
+        jbig2_images.append(xref_ext)
 
-    log.debug(f"Optimizable images: JBIG2 groups: {len(jbig2_groups)}")
-    return jbig2_groups
+    log.debug(f"Optimizable images: JBIG2: {len(jbig2_images)}")
+    return jbig2_images
 
 
 def _produce_jbig2_images(
-    jbig2_groups: dict[int, list[XrefExt]], root: Path, options, executor: Executor
+    jbig2_images: list[XrefExt], root: Path, options, executor: Executor
 ) -> None:
-    """Produce JBIG2 images from their groups."""
+    """Produce JBIG2 images using lossless single-image encoding."""
 
-    def jbig2_group_args(root: Path, groups: dict[int, list[XrefExt]]):
-        for group, xref_exts in groups.items():
-            prefix = f'group{group:08d}'
+    def jbig2_args():
+        for xref_ext in jbig2_images:
+            xref, ext = xref_ext
             yield (
-                fspath(root),  # =cwd
-                (img_name(root, xref, ext) for xref, ext in xref_exts),  # =infiles
-                prefix,  # =out_prefix
+                fspath(root),
+                img_name(root, xref, ext),
+                root / f'{xref:08d}.jbig2',
                 options.jbig2_threshold,
             )
-
-    def jbig2_single_args(root: Path, groups: dict[int, list[XrefExt]]):
-        for group, xref_exts in groups.items():
-            prefix = f'group{group:08d}'
-            # Second loop is to ensure multiple images per page are unpacked
-            for n, xref_ext in enumerate(xref_exts):
-                xref, ext = xref_ext
-                yield (
-                    fspath(root),
-                    img_name(root, xref, ext),
-                    root / f'{prefix}.{n:04d}',
-                    options.jbig2_threshold,
-                )
-
-    if options.jbig2_page_group_size > 1:
-        jbig2_args = jbig2_group_args
-        jbig2_convert = jbig2enc.convert_group
-    else:
-        jbig2_args = jbig2_single_args
-        jbig2_convert = jbig2enc.convert_single
 
     executor(
         use_threads=True,
         max_workers=options.jobs,
         progress_kwargs=dict(
-            total=len(jbig2_groups),
+            total=len(jbig2_images),
             desc="JBIG2",
-            unit='item',
+            unit='image',
             disable=not options.progress_bar,
         ),
-        task=jbig2_convert,
-        task_arguments=jbig2_args(root, jbig2_groups),
+        task=jbig2enc.convert_single,
+        task_arguments=jbig2_args(),
     )
 
 
 def convert_to_jbig2(
     pdf: Pdf,
-    jbig2_groups: dict[int, list[XrefExt]],
+    jbig2_images: list[XrefExt],
     root: Path,
     options,
     executor: Executor,
 ) -> None:
     """Convert images to JBIG2 and insert into PDF.
 
-    When the JBIG2 page group size is > 1 we do several JBIG2 images at once
-    and build a symbol dictionary that will span several pages. Each JBIG2
-    image must reference to its symbol dictionary. If too many pages shared the
-    same dictionary JBIG2 encoding becomes more expensive and less efficient.
-    The default value of 10 was determined through testing. Currently this
-    must be lossy encoding since jbig2enc does not support refinement coding.
-
-    When the JBIG2 symbolic coder is not used, each JBIG2 stands on its own
-    and needs no dictionary. Currently this must be lossless JBIG2.
+    Each JBIG2 image is encoded independently using lossless compression.
+    No symbol dictionary (JBIG2Globals) is used.
     """
-    jbig2_globals_dict: Dictionary | None
+    _produce_jbig2_images(jbig2_images, root, options, executor)
 
-    _produce_jbig2_images(jbig2_groups, root, options, executor)
+    for xref_ext in jbig2_images:
+        xref, _ = xref_ext
+        jbig2_im_file = root / f'{xref:08d}.jbig2'
+        jbig2_im_data = jbig2_im_file.read_bytes()
+        im_obj = pdf.get_object(xref, 0)
+        im_obj.write(jbig2_im_data, filter=Name.JBIG2Decode, decode_parms=None)
 
-    for group, xref_exts in jbig2_groups.items():
-        prefix = f'group{group:08d}'
-        jbig2_symfile = root / (prefix + '.sym')
-        if jbig2_symfile.exists():
-            jbig2_globals_data = jbig2_symfile.read_bytes()
-            jbig2_globals = Stream(pdf, jbig2_globals_data)
-            jbig2_globals_dict = Dictionary(JBIG2Globals=jbig2_globals)
-        elif options.jbig2_page_group_size == 1:
-            jbig2_globals_dict = None
-        else:
-            raise FileNotFoundError(jbig2_symfile)
 
-        for n, xref_ext in enumerate(xref_exts):
-            xref, _ = xref_ext
-            jbig2_im_file = root / (prefix + f'.{n:04d}')
-            jbig2_im_data = jbig2_im_file.read_bytes()
-            im_obj = pdf.get_object(xref, 0)
-            im_obj.write(
-                jbig2_im_data, filter=Name.JBIG2Decode, decode_parms=jbig2_globals_dict
-            )
+@dataclass(frozen=True, slots=True)
+class _JpegResult:
+    """A recompressed JPEG; ``opt_jpg`` is None if it was not made smaller."""
+
+    xref: Xref
+    opt_jpg: Path | None
+
+
+@dataclass(frozen=True, slots=True)
+class _DeflateResult:
+    """A deflated JPEG; ``compdata`` is empty if it was not made smaller."""
+
+    xref: Xref
+    compdata: bytes
 
 
 def _optimize_jpeg(
     xref: Xref, in_jpg: Path, opt_jpg: Path, jpeg_quality: int
-) -> tuple[Xref, Path | None]:
+) -> _JpegResult:
     with Image.open(in_jpg) as im:
-        im.save(opt_jpg, optimize=True, quality=jpeg_quality)
+        save_kwargs: dict[str, Any] = {'optimize': True}
+        if isinstance(jpeg_quality, int) and 0 < jpeg_quality <= 100:
+            save_kwargs['quality'] = jpeg_quality
+        im.save(opt_jpg, **save_kwargs)
 
     if opt_jpg.stat().st_size > in_jpg.stat().st_size:
         log.debug(f"xref {xref}, jpeg, made larger - skip")
         opt_jpg.unlink()
-        return xref, None
-    return xref, opt_jpg
+        return _JpegResult(xref, None)
+    return _JpegResult(xref, opt_jpg)
 
 
 def transcode_jpegs(
@@ -473,11 +635,11 @@ def transcode_jpegs(
             opt_jpg = in_jpg.with_suffix('.opt.jpg')
             yield xref, in_jpg, opt_jpg, options.jpeg_quality
 
-    def finish_jpeg(result: tuple[Xref, Path | None], pbar: ProgressBar):
-        xref, opt_jpg = result
-        if opt_jpg:
-            compdata = opt_jpg.read_bytes()  # JPEG can inserted into PDF as is
-            im_obj = pdf.get_object(xref, 0)
+    def finish_jpeg(result: _JpegResult, pbar: ProgressBar):
+        if result.opt_jpg:
+            # JPEG can inserted into PDF as is
+            compdata = result.opt_jpg.read_bytes()
+            im_obj = pdf.get_object(result.xref, 0)
             im_obj.write(compdata, filter=Name.DCTDecode)
         pbar.update()
 
@@ -496,6 +658,16 @@ def transcode_jpegs(
     )
 
 
+def _already_flate_encoded(image: Stream) -> bool:
+    """Check if the image already has FlateDecode in its filter chain."""
+    filt = image.get(Name.Filter)
+    if filt is None:
+        return False
+    if isinstance(filt, Array):
+        return Name.FlateDecode in list(filt)
+    return filt == Name.FlateDecode
+
+
 def _find_deflatable_jpeg(
     *, pdf: Pdf, root: Path, image: Stream, xref: Xref, options
 ) -> XrefExt | None:
@@ -504,7 +676,23 @@ def _find_deflatable_jpeg(
         return None
     _pim, filtdp = result
 
-    if filtdp[0] == Name.DCTDecode and not filtdp[1] and options.optimize >= 1:
+    # Skip if already FlateDecode compressed - would double-compress
+    if _already_flate_encoded(image):
+        return None
+
+    if (
+        filtdp[0] == Name.DCTDecode
+        and not filtdp[1]
+        and (
+            (
+                # Don't flate very large images because it will slow down PDF viewers
+                1 <= options.optimize <= 2
+                and image.get_int(Name.Width, 0, coerce=True) < FLATE_JPEG_THRESHOLD
+                and image.get_int(Name.Height, 0, coerce=True) < FLATE_JPEG_THRESHOLD
+            )
+            or options.optimize == 3
+        )
+    ):
         return XrefExt(xref, '.memory')
 
     return None
@@ -512,17 +700,17 @@ def _find_deflatable_jpeg(
 
 def _deflate_jpeg(
     pdf: Pdf, lock: threading.Lock, xref: Xref, complevel: int
-) -> tuple[Xref, bytes]:
+) -> _DeflateResult:
     with lock:
         xobj = pdf.get_object(xref, 0)
         try:
             data = xobj.read_raw_bytes()
         except PdfError:
-            return xref, b''
+            return _DeflateResult(xref, b'')
     compdata = compress(data, complevel)
     if len(compdata) >= len(data):
-        return xref, b''
-    return xref, compdata
+        return _DeflateResult(xref, b'')
+    return _DeflateResult(xref, compdata)
 
 
 def deflate_jpegs(pdf: Pdf, root: Path, options, executor: Executor) -> None:
@@ -547,12 +735,11 @@ def deflate_jpegs(pdf: Pdf, root: Path, options, executor: Executor) -> None:
         for xref in jpegs:
             yield pdf, lock, xref, complevel
 
-    def finish(result: tuple[Xref, bytes], pbar: ProgressBar):
-        xref, compdata = result
-        if len(compdata) > 0:
+    def finish(result: _DeflateResult, pbar: ProgressBar):
+        if len(result.compdata) > 0:
             with lock:
-                xobj = pdf.get_object(xref, 0)
-                xobj.write(compdata, filter=[Name.FlateDecode, Name.DCTDecode])
+                xobj = pdf.get_object(result.xref, 0)
+                xobj.write(result.compdata, filter=[Name.FlateDecode, Name.DCTDecode])
         pbar.update()
 
     executor(
@@ -575,15 +762,18 @@ def _transcode_png(pdf: Pdf, filename: Path, xref: Xref) -> bool:
     with output.open('wb') as f:
         img2pdf.convert(fspath(filename), outputstream=f, **IMG2PDF_KWARGS)
 
-    with Pdf.open(output) as pdf_image:
-        foreign_image = next(iter(pdf_image.pages[0].images.values()))
+    with Pdf.open(output, conversion_mode='explicit') as pdf_image:
+        foreign_image = next(iter(pdf_image.pages[0].get_images().values()))
         local_image = pdf.copy_foreign(foreign_image)
 
         im_obj = pdf.get_object(xref, 0)
+        # pikepdf's Object attribute access can't statically know Filter/
+        # DecodeParms hold these specific subtypes, but a copied image's
+        # stream dictionary always does per the PDF spec.
         im_obj.write(
             local_image.read_raw_bytes(),
-            filter=local_image.Filter,
-            decode_parms=local_image.DecodeParms,
+            filter=cast('Name | Array | list[Name] | None', local_image.Filter),
+            decode_parms=cast('Dictionary | Array | None', local_image.DecodeParms),
         )
 
         # Don't copy keys from the new image...
@@ -666,20 +856,23 @@ def optimize(
     save_settings: dict[str, Any],
     executor: Executor = DEFAULT_EXECUTOR,
 ) -> Path:
-    """Optimize images in a PDF file."""
+    """Optimize images in a PDF file.
+
+    Recodes image data only. Ordinary stream compression is left to the
+    ``pdf.save(**save_settings)`` call at the end of this function, which the
+    module docstring describes.
+    """
     options = context.options
     if options.optimize == 0:
         safe_symlink(input_file, output_file)
         return output_file
 
-    if options.jpeg_quality == 0:
+    if not options.jpeg_quality:
         options.jpeg_quality = DEFAULT_JPEG_QUALITY if options.optimize < 3 else 40
-    if options.png_quality == 0:
+    if not options.png_quality:
         options.png_quality = DEFAULT_PNG_QUALITY if options.optimize < 3 else 30
-    if options.jbig2_page_group_size == 0:
-        options.jbig2_page_group_size = 10 if options.jbig2_lossy else 1
 
-    with Pdf.open(input_file) as pdf:
+    with Pdf.open(input_file, conversion_mode='explicit') as pdf:
         root = output_file.parent / 'images'
         root.mkdir(exist_ok=True)
 
@@ -691,8 +884,8 @@ def optimize(
         #    transcode_pngs(pdf, jpegs, jpg_name, root, options)
         transcode_pngs(pdf, pngs, png_name, root, options, executor)
 
-        jbig2_groups = extract_images_jbig2(pdf, root, options)
-        convert_to_jbig2(pdf, jbig2_groups, root, options, executor)
+        jbig2_images = extract_images_jbig2(pdf, root, options)
+        convert_to_jbig2(pdf, jbig2_images, root, options, executor)
 
         target_file = output_file.with_suffix('.opt.pdf')
         pdf.remove_unreferenced_resources()
@@ -713,7 +906,7 @@ def optimize(
             "optimizations will not be used"
         )
         # We still need to save the file
-        with Pdf.open(input_file) as pdf:
+        with Pdf.open(input_file, conversion_mode='explicit') as pdf:
             pdf.remove_unreferenced_resources()
             pdf.save(output_file, **save_settings)
     else:
@@ -727,35 +920,27 @@ def main(infile, outfile, level, jobs=1):
     from shutil import copy  # pylint: disable=import-outside-toplevel
     from tempfile import TemporaryDirectory  # pylint: disable=import-outside-toplevel
 
-    class OptimizeOptions:
-        """Emulate ocrmypdf's options."""
-
-        def __init__(
-            self, input_file, jobs, optimize_, jpeg_quality, png_quality, jb2lossy
-        ):
-            self.input_file = input_file
-            self.jobs = jobs
-            self.optimize = optimize_
-            self.jpeg_quality = jpeg_quality
-            self.png_quality = png_quality
-            self.jbig2_page_group_size = 0
-            self.jbig2_lossy = jb2lossy
-            self.jbig2_threshold = 0.85
-            self.quiet = True
-            self.progress_bar = False
+    from ocrmypdf._options import OcrOptions  # pylint: disable=import-outside-toplevel
 
     infile = Path(infile)
-    options = OptimizeOptions(
+
+    # Create OcrOptions with optimization-specific settings
+    options = OcrOptions(
         input_file=infile,
+        output_file=outfile,  # Required field
         jobs=jobs,
-        optimize_=int(level),
+        optimize=int(level),
         jpeg_quality=0,  # Use default
         png_quality=0,
-        jb2lossy=False,
+        jbig2_threshold=0.85,
+        quiet=True,
+        progress_bar=False,
     )
 
     with TemporaryDirectory() as tmpdir:
-        context = PdfContext(options, tmpdir, infile, None, None)
+        # optimize() only reads context.options on this standalone path, so
+        # pdfinfo and plugin_manager are not needed.
+        context = PdfContext(options, Path(tmpdir), infile, None, None)  # type: ignore[arg-type]
         tmpout = Path(tmpdir) / 'out.pdf'
         optimize(
             infile,

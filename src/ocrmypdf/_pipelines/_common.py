@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import logging.handlers
@@ -11,49 +10,59 @@ import os
 import shutil
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable
 from concurrent.futures.process import BrokenProcessPool
 from concurrent.futures.thread import BrokenThreadPool
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Callable, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
+
+if TYPE_CHECKING:
+    from ocrmypdf.hocrtransform import OcrElement
 
 import PIL
+import PIL.Image
+from pikepdf import Pdf
 
+from ocrmypdf._annots import remove_broken_goto_annotations
 from ocrmypdf._concurrent import Executor, setup_executor
 from ocrmypdf._jobcontext import PageContext, PdfContext
 from ocrmypdf._logging import PageNumberFilter
-from ocrmypdf._metadata import metadata_fixup
+from ocrmypdf._metadata import PikepdfProgress
+from ocrmypdf._options import OcrOptions
+from ocrmypdf._pageboxes import _format_pages
 from ocrmypdf._pipeline import (
-    convert_to_pdfa,
+    FinishedPdf,
     create_ocr_image,
     create_pdf_page_from_image,
     create_visible_page_jpg,
-    generate_postscript_stub,
+    finish_output_pdf,
     get_orientation_correction,
-    get_pdf_save_settings,
-    optimize_pdf,
+    get_pdfinfo,
+    is_vector_only_page,
     preprocess_clean,
     preprocess_deskew,
     preprocess_remove_background,
     rasterize,
     rasterize_preview,
-    should_linearize,
     should_visible_page_image_use_jpg,
 )
 from ocrmypdf._plugin_manager import OcrmypdfPluginManager
 from ocrmypdf._validation import (
     report_output_file_size,
 )
-from ocrmypdf.exceptions import ExitCode, ExitCodeException
+from ocrmypdf.exceptions import BadArgsError, ExitCode, ExitCodeException
 from ocrmypdf.helpers import (
-    available_cpu_count,
     check_pdf,
     pikepdf_enable_mmap,
+    release_free_memory,
+    running_in_docker,
+    running_in_snap,
     samefile,
 )
 from ocrmypdf.pdfa import file_claims_pdfa
+from ocrmypdf.pdfinfo import PdfInfo
 
 log = logging.getLogger(__name__)
 tls = threading.local()
@@ -99,8 +108,29 @@ class PageResult(NamedTuple):
     orientation_correction: int = 0
     """Orientation correction in degrees."""
 
+    ocr_tree: OcrElement | None = None
+    """Direct OcrElement tree (when using generate_ocr() API)."""
 
-@dataclass
+
+class HOCRResultEncoder(json.JSONEncoder):
+    def default(self, obj):
+        if isinstance(obj, Path):
+            return {'Path': str(obj)}
+        return super().default(obj)
+
+
+class HOCRResultDecoder(json.JSONDecoder):
+    def __init__(self, *args, **kwargs):
+        kwargs['object_hook'] = self.dict_to_object
+        super().__init__(*args, **kwargs)
+
+    def dict_to_object(self, d):
+        if 'Path' in d:
+            return Path(d['Path'])
+        return d
+
+
+@dataclass(frozen=True, slots=True)
 class HOCRResult:
     """Result when hOCR is finished processing."""
 
@@ -119,38 +149,45 @@ class HOCRResult:
     orientation_correction: int = 0
     """Orientation correction in degrees."""
 
-    def __getstate__(self):
-        """Return state values to be pickled."""
-        return {
-            k: (
-                ('Path://' + str(v))
-                if k in ('pdf_page_from_image', 'hocr', 'textpdf') and v is not None
-                else v
-            )
-            for k, v in self.__dict__.items()
-        }
-
-    def __setstate__(self, state):
-        """Restore state from the unpickled state values."""
-        self.__dict__.update(
-            {
-                k: (
-                    Path(v.removeprefix('Path://'))
-                    if k in ('pdf_page_from_image', 'hocr', 'textpdf') and v is not None
-                    else v
-                )
-                for k, v in state.items()
-            }
-        )
+    ocr_tree: OcrElement | None = None
+    """Direct OcrElement tree (when using generate_ocr() API)."""
 
     @classmethod
     def from_json(cls, json_str: str) -> HOCRResult:
         """Create an instance from a dict."""
-        return cls(**json.loads(json_str))
+        return cls(**json.loads(json_str, cls=HOCRResultDecoder))
 
     def to_json(self) -> str:
         """Serialize to a JSON string."""
-        return json.dumps(self.__getstate__())
+        return json.dumps(
+            {field.name: getattr(self, field.name) for field in fields(self)},
+            cls=HOCRResultEncoder,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IntermediateImages:
+    """The rasterized, preprocessed images of a page."""
+
+    ocr_image: Path
+    """Image to run OCR on."""
+
+    visible_image: Path | None
+    """Image to present in the output; None for lossless reconstruction."""
+
+
+@dataclass(frozen=True, slots=True)
+class PageImages:
+    """The images of a page that are ready for OCR and grafting."""
+
+    ocr_image: Path
+    """Image to run OCR on."""
+
+    pdf_page_from_image: Path | None
+    """Single page PDF from image; None for lossless reconstruction."""
+
+    orientation_correction: int
+    """Orientation correction in degrees."""
 
 
 def configure_debug_logging(
@@ -183,7 +220,7 @@ def configure_debug_logging(
     return log_file_handler, remover
 
 
-def worker_init(max_pixels: int) -> None:
+def worker_init(max_pixels: int | None) -> None:
     """Initialize a worker thread or process."""
     # In Windows, child process will not inherit our change to this value in
     # the parent process, so ensure workers get it set. Not needed when running
@@ -195,7 +232,7 @@ def worker_init(max_pixels: int) -> None:
 @contextmanager
 def manage_debug_log_handler(
     *,
-    options: argparse.Namespace,
+    options: OcrOptions,
     work_folder: Path,
 ):
     remover = None
@@ -215,6 +252,22 @@ def manage_debug_log_handler(
             remover()
 
 
+def _print_temp_folder_location(work_folder: Path):
+    """Print the location of the temporary work folder."""
+    msgs = [f"Temporary working files retained at:\n{work_folder}"]
+    if running_in_docker():  # pragma: no cover
+        msgs.append(
+            "OCRmyPDF is running in a Docker container, "
+            "so the files will be inside the container."
+        )
+    elif running_in_snap():  # pragma: no cover
+        msgs.append(
+            "OCRmyPDF is running in a Snap container, "
+            "so the files will be inside the container."
+        )
+    print('\n'.join(msgs), file=sys.stderr)
+
+
 @contextmanager
 def manage_work_folder(*, work_folder: Path, retain: bool, print_location: bool):
     try:
@@ -222,17 +275,14 @@ def manage_work_folder(*, work_folder: Path, retain: bool, print_location: bool)
     finally:
         if retain:
             if print_location:
-                print(
-                    f"Temporary working files retained at:\n{work_folder}",
-                    file=sys.stderr,
-                )
+                _print_temp_folder_location(work_folder)
         else:
             shutil.rmtree(work_folder, ignore_errors=True)
 
 
 def cli_exception_handler(
-    fn: Callable[[argparse.Namespace, OcrmypdfPluginManager], ExitCode],
-    options: argparse.Namespace,
+    fn: Callable[[OcrOptions, OcrmypdfPluginManager], ExitCode],
+    options: OcrOptions,
     plugin_manager: OcrmypdfPluginManager,
 ) -> ExitCode:
     """Convert exceptions into command line error messages and exit codes.
@@ -262,6 +312,16 @@ def cli_exception_handler(
         else:
             log.error(type(e).__name__)
         return e.exit_code
+    except ValueError as e:
+        # Convert Pydantic validation errors to BadArgsError for proper exit code
+        if "validation error" in str(e).lower() or "value error" in str(e).lower():
+            if options.verbose >= 1:
+                log.exception("Validation error")
+            else:
+                log.error("Invalid argument: %s", str(e))
+            return ExitCode.bad_args
+        # Re-raise other ValueErrors to be caught by the general exception handler
+        raise
     except PIL.Image.DecompressionBombError:
         log.exception(
             "A decompression bomb error was encountered while executing the "
@@ -286,18 +346,61 @@ def cli_exception_handler(
 
 
 def setup_pipeline(
-    options: argparse.Namespace,
+    options: OcrOptions,
     plugin_manager: OcrmypdfPluginManager,
 ) -> Executor:
     # Any changes to options will not take effect for options that are already
     # bound to function parameters in the pipeline. (For example
     # options.input_file, options.pdf_renderer are already bound.)
-    if not options.jobs:
-        options.jobs = available_cpu_count()
+    # Note: OcrOptions is immutable, so we can't modify options.jobs directly
+    # The jobs field should already be set correctly during OcrOptions creation
+
+    # Apply PIL max image pixels side effect only when explicitly requested.
+    # When None, leave PIL.Image.MAX_IMAGE_PIXELS as the host application
+    # configured it. The CLI passes its own default (250.0) via argparse.
+    if options.max_image_mpixels is not None:
+        PIL.Image.MAX_IMAGE_PIXELS = int(options.max_image_mpixels * 1_000_000)
+        if PIL.Image.MAX_IMAGE_PIXELS == 0:
+            PIL.Image.MAX_IMAGE_PIXELS = None
 
     pikepdf_enable_mmap()
     executor = setup_executor(plugin_manager)
     return executor
+
+
+def do_get_pdfinfo(pdf_path: Path, executor: Executor, options) -> PdfInfo:
+    # Handle pages field - it might be a string that needs conversion.
+    # A string indicates the ``end`` alias was used and resolution was
+    # deferred; we resolve it now using the document's actual page count.
+    check_pages = options.pages
+    if isinstance(check_pages, str):
+        from ocrmypdf._options import _pages_from_ranges
+
+        with Pdf.open(pdf_path, conversion_mode='explicit') as pdf:
+            total_pages = len(pdf.pages)
+        check_pages = _pages_from_ranges(check_pages, total_pages=total_pages)
+        options.pages = check_pages
+
+    pdfinfo = get_pdfinfo(
+        pdf_path,
+        executor=executor,
+        detailed_analysis=options.redo_ocr,
+        progbar=options.progress_bar,
+        max_workers=options.jobs,
+        use_threads=options.use_threads,
+        check_pages=check_pages,
+    )
+    if check_pages:
+        missing = [pageno for pageno in check_pages if pageno >= len(pdfinfo)]
+        if missing:
+            message = (
+                f"--pages refers to page(s) {_format_pages(missing)}, "
+                f"but the input file has only {len(pdfinfo)} pages"
+            )
+            if len(missing) == len(check_pages):
+                raise BadArgsError(message)
+            log.warning(message)
+    return pdfinfo
 
 
 def preprocess(
@@ -317,40 +420,55 @@ def preprocess(
     return image
 
 
+def page_is_lossless(page_context: PageContext) -> bool:
+    """Check if the page's original content will be kept in the output."""
+    return page_context.options.lossless_reconstruction or is_vector_only_page(
+        page_context
+    )
+
+
 def make_intermediate_images(
     page_context: PageContext, orientation_correction: int
-) -> tuple[Path, Path | None]:
+) -> IntermediateImages:
     """Create intermediate and preprocessed images for OCR."""
     options = page_context.options
+    lossless = page_is_lossless(page_context)
+    if is_vector_only_page(page_context):
+        # Digitally produced; nothing to straighten, clean or flatten
+        remove_background = deskew = clean_final = False
+    else:
+        remove_background = options.remove_background
+        deskew = options.deskew
+        clean_final = options.clean_final
 
     ocr_image = preprocess_out = None
     rasterize_out = rasterize(
-        page_context.origin,
+        page_context.raster_source,
         page_context,
         correction=orientation_correction,
         remove_vectors=False,
     )
 
-    if not any([options.clean, options.clean_final, options.remove_vectors]):
+    if not any([options.clean, clean_final, options.remove_vectors]):
         ocr_image = preprocess_out = preprocess(
             page_context,
             rasterize_out,
-            options.remove_background,
-            options.deskew,
+            remove_background,
+            deskew,
             clean=False,
         )
     else:
-        if not options.lossless_reconstruction:
+        if not lossless:
             preprocess_out = preprocess(
                 page_context,
                 rasterize_out,
-                options.remove_background,
-                options.deskew,
-                clean=options.clean_final,
+                remove_background,
+                deskew,
+                clean=clean_final,
             )
         if options.remove_vectors:
             rasterize_ocr_out = rasterize(
-                page_context.origin,
+                page_context.raster_source,
                 page_context,
                 correction=orientation_correction,
                 remove_vectors=True,
@@ -362,7 +480,7 @@ def make_intermediate_images(
         if (
             preprocess_out
             and rasterize_ocr_out == rasterize_out
-            and options.clean == options.clean_final
+            and options.clean == clean_final
         ):
             # Optimization: image for OCR is identical to presentation image
             ocr_image = preprocess_out
@@ -370,36 +488,37 @@ def make_intermediate_images(
             ocr_image = preprocess(
                 page_context,
                 rasterize_ocr_out,
-                options.remove_background,
-                options.deskew,
+                remove_background,
+                deskew,
                 clean=options.clean,
             )
-    return ocr_image, preprocess_out
+    return IntermediateImages(ocr_image=ocr_image, visible_image=preprocess_out)
 
 
-def process_page(page_context: PageContext) -> tuple[Path, Path | None, int]:
+def process_page(page_context: PageContext) -> PageImages:
     """Process page to create OCR image, visible page image and orientation."""
     options = page_context.options
     orientation_correction = 0
     if options.rotate_pages:
         # Rasterize
-        rasterize_preview_out = rasterize_preview(page_context.origin, page_context)
+        rasterize_preview_out = rasterize_preview(
+            page_context.raster_source, page_context
+        )
         orientation_correction = get_orientation_correction(
             rasterize_preview_out, page_context
         )
 
-    ocr_image, preprocess_out = make_intermediate_images(
-        page_context, orientation_correction
-    )
-    ocr_image_out = create_ocr_image(ocr_image, page_context)
+    images = make_intermediate_images(page_context, orientation_correction)
+    preprocess_out = images.visible_image
+    ocr_image_out = create_ocr_image(images.ocr_image, page_context)
 
     pdf_page_from_image_out = None
-    if not options.lossless_reconstruction:
+    if not page_is_lossless(page_context):
         assert preprocess_out
         visible_image_out = preprocess_out
         if should_visible_page_image_use_jpg(page_context.pageinfo):
             visible_image_out = create_visible_page_jpg(visible_image_out, page_context)
-        filtered_image = page_context.plugin_manager.hook.filter_page_image(
+        filtered_image = page_context.plugin_manager.filter_page_image(
             page=page_context, image_filename=visible_image_out
         )
         if filtered_image is not None:  # None if no hook is present
@@ -407,45 +526,84 @@ def process_page(page_context: PageContext) -> tuple[Path, Path | None, int]:
         pdf_page_from_image_out = create_pdf_page_from_image(
             visible_image_out, page_context, orientation_correction
         )
-    return ocr_image_out, pdf_page_from_image_out, orientation_correction
+
+    # Every page image we needed is now on disk. Hand the memory back before the
+    # caller starts the OCR engine, whose own peak would otherwise stack on top
+    # of buffers we have finished with.
+    release_free_memory()
+    return PageImages(
+        ocr_image=ocr_image_out,
+        pdf_page_from_image=pdf_page_from_image_out,
+        orientation_correction=orientation_correction,
+    )
 
 
-def postprocess(
-    pdf_file: Path, context: PdfContext, executor: Executor
-) -> tuple[Path, Sequence[str]]:
-    """Postprocess the PDF file."""
-    pdf_out = pdf_file
-    if context.options.output_type.startswith('pdfa'):
-        ps_stub_out = generate_postscript_stub(context)
-        pdf_out = convert_to_pdfa(pdf_out, ps_stub_out, context)
+def postprocess(pdf_file: Path, context: PdfContext, executor: Executor) -> FinishedPdf:
+    """Postprocess the PDF file.
 
-    optimizing = context.plugin_manager.hook.is_optimization_enabled(context=context)
-    save_settings = get_pdf_save_settings(context.options.output_type)
-    save_settings['linearize'] = not optimizing and should_linearize(pdf_out, context)
+    Repairs broken annotations, then produces the output file of the
+    requested type with `finish_output_pdf`.
+    """
+    with Pdf.open(pdf_file, conversion_mode='explicit') as pdf:
+        fix_annots = context.get_path('fix_annots.pdf')
+        if remove_broken_goto_annotations(pdf):
+            pdf.save(fix_annots)
+            pdf_out = fix_annots
+        else:
+            pdf_out = pdf_file
+    return finish_output_pdf(pdf_out, context, executor)
 
-    pdf_out = metadata_fixup(pdf_out, context, pdf_save_settings=save_settings)
-    return optimize_pdf(pdf_out, context, executor)
 
-
-def report_output_pdf(options, start_input_file, optimize_messages) -> ExitCode:
-    if options.output_file == '-':
+def report_output_pdf(
+    options,
+    start_input_file,
+    optimize_messages,
+    *,
+    plugin_manager: OcrmypdfPluginManager,
+) -> ExitCode:
+    destination = options.output_target
+    if destination.is_stdio:
         log.info("Output sent to stdout")
-    elif hasattr(options.output_file, 'writable') and options.output_file.writable():
+    elif destination.is_stream:
         log.info("Output written to stream")
     elif samefile(options.output_file, Path(os.devnull)):
         pass  # Say nothing when sending to dev null
     else:
-        if options.output_type.startswith('pdfa'):
+        if options.output_type == 'auto':
+            # For 'auto' mode, check what we actually produced
+            actual_type = options.extra_attrs.get('_actual_output_type', 'pdf')
+            pdfa_info = file_claims_pdfa(options.output_file)
+            if actual_type == 'pdfa' and pdfa_info['pass']:
+                log.info(
+                    "Output file is a %s (auto mode achieved PDF/A)",
+                    pdfa_info['conformance'],
+                )
+            elif pdfa_info['pass']:
+                # Unexpectedly got PDF/A
+                log.info("Output file is a %s", pdfa_info['conformance'])
+            else:
+                # Regular PDF - this is expected for auto mode fallback
+                log.info("Output file is a PDF (auto mode)")
+        elif options.output_type.startswith('pdfa'):
             pdfa_info = file_claims_pdfa(options.output_file)
             if pdfa_info['pass']:
                 log.info("Output file is a %s (as expected)", pdfa_info['conformance'])
             else:
                 log.warning(
-                    "Output file is okay but is not PDF/A (seems to be %s)",
+                    "Output file is a valid PDF, but conversion to PDF/A did not "
+                    "succeed (issue: %s)",
                     pdfa_info['conformance'],
                 )
                 return ExitCode.pdfa_conversion_failed
-        if not check_pdf(options.output_file):
+        # Decoding every stream can take minutes on large image-heavy files, so
+        # show progress rather than appear hung after the output is written.
+        with PikepdfProgress(
+            plugin_manager.get_progressbar_class(),
+            options.progress_bar,
+            desc="Checking output",
+        ) as pbar:
+            output_ok = check_pdf(options.output_file, progress=pbar)
+        if not output_ok:
             log.warning('Output file: The generated PDF is INVALID')
             return ExitCode.invalid_output_pdf
         report_output_file_size(

@@ -7,21 +7,19 @@ from __future__ import annotations
 
 import logging
 import os
-import shlex
-import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from subprocess import PIPE, STDOUT
 from tempfile import TemporaryDirectory
-from typing import Union
 
-from packaging.version import Version
 from PIL import Image
 
-from ocrmypdf.exceptions import MissingDependencyError, SubprocessOutputError
-from ocrmypdf.subprocess import get_version, run
+from ocrmypdf._exec._probe import ToolProbe
+from ocrmypdf.exceptions import SubprocessOutputError
+from ocrmypdf.subprocess import run
 
 # unpaper documentation:
 # https://github.com/Flameeyes/unpaper/blob/main/doc/basic-concepts.md
@@ -29,7 +27,7 @@ from ocrmypdf.subprocess import get_version, run
 
 UNPAPER_IMAGE_PIXEL_LIMIT = 256 * 1024 * 1024
 
-DecFloat = Union[Decimal, float]
+DecFloat = Decimal | float
 
 log = logging.getLogger(__name__)
 
@@ -49,12 +47,22 @@ class UnpaperImageTooLargeError(Exception):
         super().__init__(self.message)
 
 
-def version() -> Version:
-    return Version(get_version('unpaper'))
+PROBE = ToolProbe(program='unpaper', version_regex=r'(?m).*?(\d+(\.\d+)(\.\d+)?)')
+version = PROBE.version
+available = PROBE.available
+
+
+@dataclass(frozen=True, slots=True)
+class _UnpaperIO:
+    """The files and working directory for one run of unpaper."""
+
+    input_png: Path
+    output_pnm: Path
+    tmpdir: Path
 
 
 @contextmanager
-def _setup_unpaper_io(input_file: Path) -> Iterator[tuple[Path, Path, Path]]:
+def _setup_unpaper_io(input_file: Path) -> Iterator[_UnpaperIO]:
     with Image.open(input_file) as im:
         if im.width * im.height >= UNPAPER_IMAGE_PIXEL_LIMIT:
             raise UnpaperImageTooLargeError(w=im.width, h=im.height)
@@ -66,7 +74,7 @@ def _setup_unpaper_io(input_file: Path) -> Iterator[tuple[Path, Path, Path]]:
         # unpaper can write .png too, but it seems to write them slowly
         # adds a few seconds to test suite - so just use pnm
         output_pnm = tmppath / 'output.pnm'
-        yield input_png, output_pnm, tmppath
+        yield _UnpaperIO(input_png, output_pnm, tmppath)
 
 
 def run_unpaper(
@@ -74,7 +82,8 @@ def run_unpaper(
 ) -> None:
     args_unpaper = ['unpaper', '-v', '--dpi', str(round(dpi, 6))] + mode_args
 
-    with _setup_unpaper_io(input_file) as (input_png, output_pnm, tmpdir):
+    with _setup_unpaper_io(input_file) as io:
+        input_png, output_pnm, tmpdir = io.input_png, io.output_pnm, io.tmpdir
         # To prevent any shenanigans from accepting arbitrary parameters in
         # --unpaper-args, we:
         # 1) run with cwd set to a tmpdir with only unpaper's files
@@ -101,13 +110,6 @@ def run_unpaper(
                 + " Called with: "
                 + str(args_unpaper)
             ) from e
-
-
-def validate_custom_args(args: str) -> list[str]:
-    unpaper_args = shlex.split(args)
-    if any(('/' in arg or arg == '.' or arg == '..') for arg in unpaper_args):
-        raise ValueError('No filenames allowed in --unpaper-args')
-    return unpaper_args
 
 
 def clean(

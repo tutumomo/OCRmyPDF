@@ -7,6 +7,7 @@ import operator
 from io import BytesIO
 from math import cos, pi, sin
 from os import fspath
+from subprocess import run
 
 import img2pdf
 import pikepdf
@@ -18,12 +19,11 @@ from ocrmypdf._exec import ghostscript
 from ocrmypdf._plugin_manager import get_plugin_manager
 from ocrmypdf.helpers import IMG2PDF_KWARGS, Resolution
 from ocrmypdf.pdfinfo import PdfInfo
+from ocrmypdf.pluginspec import GhostscriptRasterDevice
 
-from .conftest import check_ocrmypdf, run_ocrmypdf_api
+from .conftest import RENDERERS, check_ocrmypdf, run_ocrmypdf_api
 
 # pylintx: disable=unused-variable
-
-RENDERERS = ['hocr', 'sandwich']
 
 
 def compare_images_monochrome(
@@ -39,7 +39,7 @@ def compare_images_monochrome(
         ghostscript.rasterize_pdf(
             pdf,
             png,
-            raster_device='pngmono',
+            raster_device=GhostscriptRasterDevice.PNGMONO,
             raster_dpi=Resolution(100, 100),
             pageno=pageno,
             rotation=0,
@@ -50,20 +50,20 @@ def compare_images_monochrome(
 
     with Image.open(reference_png) as reference_im, Image.open(test_png) as test_im:
         assert reference_im.mode == test_im.mode == '1'
+        assert reference_im.size == test_im.size, "Images must be the same size"
+
+        # XOR the images: matching pixels become 0, different pixels become 1
         difference = ImageChops.logical_xor(reference_im, test_im)
-        assert difference.mode == '1'
 
-        histogram = difference.histogram()
-        assert (
-            len(histogram) == 256
-        ), "Expected Pillow to convert to grayscale for histogram"
-
-        # All entries other than first and last will be 0
-        count_same = histogram[0]
-        count_different = histogram[-1]
+        # Count matching pixels directly using getcolors()
+        # For a binary image, getcolors returns [(count, 0), (count, 1)] or subset
+        colors = difference.getcolors()
+        color_counts = {color: count for count, color in colors}
+        count_same = color_counts.get(0, 0)  # 0 = matching pixels (XOR result is 0)
+        count_different = color_counts.get(255, 0)  # 255 = different pixels
         total = count_same + count_different
 
-        return count_same / (total)
+        return count_same / total
 
 
 def test_monochrome_comparison(resources, outdir):
@@ -145,7 +145,8 @@ def test_autorotate_threshold(threshold, op, comparison_threshold, resources, ou
     assert op(cmp, comparison_threshold)
 
 
-def test_rotated_skew_timeout(resources, outpdf):
+@pytest.mark.parametrize('rasterizer', ['pypdfium', 'ghostscript'])
+def test_rotated_skew_timeout(resources, outpdf, rasterizer):
     """Check rotated skew timeout.
 
     This document contains an image that is rotated 90 into place with a
@@ -157,19 +158,21 @@ def test_rotated_skew_timeout(resources, outpdf):
     input_file = resources / 'rotated_skew.pdf'
     in_pageinfo = PdfInfo(input_file)[0]
 
-    assert (
-        in_pageinfo.height_pixels < in_pageinfo.width_pixels
-    ), "Expected the input page to be landscape"
+    assert in_pageinfo.height_pixels < in_pageinfo.width_pixels, (
+        "Expected the input page to be landscape"
+    )
     assert in_pageinfo.rotation == 90, "Expected a rotated page"
 
     out = check_ocrmypdf(
         input_file,
         outpdf,
         '--pdf-renderer',
-        'hocr',
+        'fpdf2',
         '--deskew',
         '--tesseract-timeout',
         '0',
+        '--rasterizer',
+        rasterizer,
     )
 
     out_pageinfo = PdfInfo(out)[0]
@@ -179,12 +182,13 @@ def test_rotated_skew_timeout(resources, outpdf):
 
     assert out_pageinfo.rotation == 0, "Expected no page rotation for output"
 
-    assert (
-        in_pageinfo.width_pixels == h and in_pageinfo.height_pixels == w
-    ), "Expected page rotation to be baked in"
+    assert in_pageinfo.width_pixels == h and in_pageinfo.height_pixels == w, (
+        "Expected page rotation to be baked in"
+    )
 
 
-def test_rotate_deskew_ocr_timeout(resources, outdir):
+@pytest.mark.parametrize('rasterizer', ['pypdfium', 'ghostscript'])
+def test_rotate_deskew_ocr_timeout(resources, outdir, rasterizer):
     check_ocrmypdf(
         resources / 'rotated_skew.pdf',
         outdir / 'deskewed.pdf',
@@ -195,7 +199,9 @@ def test_rotate_deskew_ocr_timeout(resources, outdir):
         '--tesseract-timeout',
         '0',
         '--pdf-renderer',
-        'hocr',
+        'fpdf2',
+        '--rasterizer',
+        rasterizer,
     )
 
     cmp = compare_images_monochrome(
@@ -207,37 +213,72 @@ def test_rotate_deskew_ocr_timeout(resources, outdir):
     )
 
     # Confirm that the page still got deskewed
-    assert cmp > 0.95
+    # pypdfium anti-aliases so gets better visual quality, but lower score (0.88)
+    # on monochrome comparison; ghostscript looks ugly but gets > 0.95
+    assert cmp > 0.85
+
+
+@pytest.mark.parametrize('renderer', RENDERERS)
+def test_rotate_pages_ocr_timeout(renderer, resources, outpdf):
+    # With OCR disabled by a zero timeout, orientation detection still runs,
+    # so pages must be rotated even though no text layer is added.
+    check_ocrmypdf(
+        resources / 'cardinal.pdf',
+        outpdf,
+        '--rotate-pages',
+        '--rotate-pages-threshold',
+        '0',
+        '--tesseract-timeout',
+        '0',
+        '--pdf-renderer',
+        renderer,
+        '--output-type',
+        'pdf',
+    )
+
+    with pikepdf.open(outpdf) as pdf:
+        rotations = [int(page.obj.get(pikepdf.Name.Rotate, 0)) for page in pdf.pages]
+        assert rotations == [0, 270, 180, 90]
+        for page in pdf.pages:
+            xobjs = page.Resources.get(pikepdf.Name.XObject, {})
+            assert not any(str(name).startswith('/OCR-') for name in xobjs.keys()), (
+                "Expected no text layer"
+            )
+
+
+def make_rotate_test(imagefile, outdir, prefix, image_angle, page_angle, cropbox=None):
+    memimg = BytesIO()
+    with Image.open(fspath(imagefile)) as im:
+        if image_angle != 0:
+            ccw_angle = -image_angle % 360
+            im = im.transpose(getattr(Image.Transpose, f'ROTATE_{ccw_angle}'))
+        im.save(memimg, format='PNG')
+    memimg.seek(0)
+    mempdf = BytesIO()
+    img2pdf.convert(
+        memimg.read(),
+        layout_fun=img2pdf.get_fixed_dpi_layout_fun((200, 200)),
+        outputstream=mempdf,
+        **IMG2PDF_KWARGS,
+    )
+    mempdf.seek(0)
+    with pikepdf.open(mempdf) as pdf:
+        pdf.pages[0].Rotate = page_angle
+        target = outdir / f'{prefix}_{image_angle}_{page_angle}.pdf'
+        if cropbox:
+            pdf.pages[0].CropBox = cropbox
+        pdf.save(target)
+        return target
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize('page_angle', (0, 90, 180, 270))
 @pytest.mark.parametrize('image_angle', (0, 90, 180, 270))
 def test_rotate_page_level(image_angle, page_angle, resources, outdir, caplog):
-    def make_rotate_test(prefix, image_angle, page_angle):
-        memimg = BytesIO()
-        with Image.open(fspath(resources / 'typewriter.png')) as im:
-            if image_angle != 0:
-                ccw_angle = -image_angle % 360
-                im = im.transpose(getattr(Image.Transpose, f'ROTATE_{ccw_angle}'))
-            im.save(memimg, format='PNG')
-        memimg.seek(0)
-        mempdf = BytesIO()
-        img2pdf.convert(
-            memimg.read(),
-            layout_fun=img2pdf.get_fixed_dpi_layout_fun((200, 200)),
-            outputstream=mempdf,
-            **IMG2PDF_KWARGS,
-        )
-        mempdf.seek(0)
-        with pikepdf.open(mempdf) as pdf:
-            pdf.pages[0].Rotate = page_angle
-            target = outdir / f'{prefix}_{image_angle}_{page_angle}.pdf'
-            pdf.save(target)
-            return target
-
-    reference = make_rotate_test('ref', 0, 0)
-    test = make_rotate_test('test', image_angle, page_angle)
+    reference = make_rotate_test(resources / 'typewriter.png', outdir, 'ref', 0, 0)
+    test = make_rotate_test(
+        resources / 'typewriter.png', outdir, 'test', image_angle, page_angle
+    )
     out = test.with_suffix('.out.pdf')
 
     exitcode = run_ocrmypdf_api(
@@ -253,35 +294,113 @@ def test_rotate_page_level(image_angle, page_angle, resources, outdir, caplog):
     assert compare_images_monochrome(outdir, reference, 1, out, 1) > 0.2
 
 
-def test_rasterize_rotates(resources, tmp_path):
+@pytest.mark.slow
+@pytest.mark.parametrize('page_rotate_angle', (0, 90, 180, 270))
+def test_page_rotate_tag(page_rotate_angle, resources, outdir, caplog):
+    # Check that pages that have an image that is misrotated but restored to
+    # correct rotation with a /Rotate will be processed correct and yield text.
+    test = make_rotate_test(
+        resources / 'crom.png', outdir, 'test', -page_rotate_angle, page_rotate_angle
+    )
+    out = test.with_suffix('.out.pdf')
+    exitcode = run_ocrmypdf_api(
+        test,
+        out,
+        '-O0',
+    )
+    assert exitcode == 0, caplog.text
+
+    def pdftotext(filename):
+        return (
+            run(['pdftotext', '-enc', 'UTF-8', filename, '-'], capture_output=True)
+            .stdout.strip()
+            .decode('utf-8')
+        )
+
+    test_text = pdftotext(out)
+    assert 'is a' in test_text, test_text
+
+
+@pytest.mark.parametrize('page_rotate_angle', (0, 90, 180, 270))
+@pytest.mark.parametrize('renderer', ['sandwich', 'fpdf2'])
+@pytest.mark.parametrize('output_type', ['pdf', 'pdfa'])
+def test_rotate_and_crop(
+    resources, outdir, page_rotate_angle, renderer, output_type, caplog
+):
+    cropbox = (100, 200, 1000, 800)
+    reference = make_rotate_test(
+        resources / 'typewriter.png', outdir, 'ref', 0, 0, cropbox
+    )
+    test = make_rotate_test(
+        resources / 'typewriter.png',
+        outdir,
+        'test',
+        -page_rotate_angle,
+        page_rotate_angle,
+        cropbox,
+    )
+    out = test.with_suffix('.out.pdf')
+
+    exitcode = run_ocrmypdf_api(
+        test,
+        out,
+        '-O0',
+        '--rotate-pages',
+        '--rotate-pages-threshold',
+        '0',
+        '--pdf-renderer',
+        renderer,
+        '--output-type',
+        output_type,
+        '--no-progress-bar',
+    )
+    assert exitcode == 0, caplog.text
+
+    assert compare_images_monochrome(outdir, reference, 1, out, 1) > 0.9
+
+
+@pytest.mark.parametrize('rasterizer', ['pypdfium', 'ghostscript'])
+def test_rasterize_rotates(resources, tmp_path, rasterizer):
+    from ocrmypdf._options import OcrOptions
+
     pm = get_plugin_manager([])
 
+    options = OcrOptions(
+        input_file=resources / 'graph.pdf',
+        output_file=tmp_path / 'out.pdf',
+        rasterizer=rasterizer,
+    )
+
     img = tmp_path / 'img90.png'
-    pm.hook.rasterize_pdf_page(
+    pm.rasterize_pdf_page(
         input_file=resources / 'graph.pdf',
         output_file=img,
-        raster_device='pngmono',
+        raster_device=GhostscriptRasterDevice.PNGMONO,
         raster_dpi=Resolution(20, 20),
         page_dpi=Resolution(20, 20),
         pageno=1,
         rotation=90,
         filter_vector=False,
         stop_on_soft_error=True,
+        options=options,
+        use_cropbox=False,
     )
     with Image.open(img) as im:
         assert im.size == (83, 200), "Image not rotated"
 
     img = tmp_path / 'img180.png'
-    pm.hook.rasterize_pdf_page(
+    pm.rasterize_pdf_page(
         input_file=resources / 'graph.pdf',
         output_file=img,
-        raster_device='pngmono',
+        raster_device=GhostscriptRasterDevice.PNGMONO,
         raster_dpi=Resolution(20, 20),
         page_dpi=Resolution(20, 20),
         pageno=1,
         rotation=180,
         filter_vector=False,
         stop_on_soft_error=True,
+        options=options,
+        use_cropbox=False,
     )
     assert Image.open(img).size == (200, 83), "Image not rotated"
 
@@ -318,16 +437,16 @@ def test_simulated_scan(outdir):
     )
 
     with pikepdf.open(outdir / 'out.pdf') as pdf:
-        assert (
-            pdf.pages[1].mediabox[2] > pdf.pages[1].mediabox[3]
-        ), "Wrong orientation: not landscape"
-        assert (
-            pdf.pages[3].mediabox[2] > pdf.pages[3].mediabox[3]
-        ), "Wrong orientation: Not landscape"
+        assert pdf.pages[1].mediabox[2] > pdf.pages[1].mediabox[3], (
+            "Wrong orientation: not landscape"
+        )
+        assert pdf.pages[3].mediabox[2] > pdf.pages[3].mediabox[3], (
+            "Wrong orientation: Not landscape"
+        )
 
-        assert (
-            pdf.pages[0].mediabox[2] < pdf.pages[0].mediabox[3]
-        ), "Wrong orientation: Not portrait"
-        assert (
-            pdf.pages[2].mediabox[2] < pdf.pages[2].mediabox[3]
-        ), "Wrong orientation: Not portrait"
+        assert pdf.pages[0].mediabox[2] < pdf.pages[0].mediabox[3], (
+            "Wrong orientation: Not portrait"
+        )
+        assert pdf.pages[2].mediabox[2] < pdf.pages[2].mediabox[3], (
+            "Wrong orientation: Not portrait"
+        )

@@ -9,199 +9,330 @@ on:
       - ci
       - release/*
       - feature/*
-    tags:
-      - v*
     paths-ignore:
       - README*
   pull_request:
+  schedule:
+    # Nightly run with --runslow on all platforms; slow tests are otherwise
+    # only run on one Linux matrix cell per push/PR.
+    - cron: "40 8 * * *"
 
 jobs:
+  lint:
+    name: Lint (prek)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.9.x"
+          # Disabled because setup-uv keys its cache on the runner default Python
+          # rather than the matrix one, so all jobs collide on one ~100 KB cache.
+          enable-cache: false
+
+      - name: "Set up Python"
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Run prek
+        run: |
+          uv run prek run --all-files
+
   test_linux:
     name: Test ${{ matrix.os }} with Python ${{ matrix.python }}
+    needs: lint
     runs-on: ${{ matrix.os }}
+    # Python release candidates are informational and do not block the build.
+    continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         include:
           - os: ubuntu-22.04
-            python: "3.10"
-          - os: ubuntu-22.04
+            tesseract_ppa: "ppa"
             python: "3.11"
-          - os: ubuntu-22.04
-            python: "3.10"
-            tesseract5: true
-          - os: ubuntu-latest
-            python: "3.12"
-            tesseract5: true
-          # - os: ubuntu-latest
-          #   python: "pypy3.10"
+          - os: ubuntu-24.04
+            python: "3.14"
+            runslow: "runslow"
+          - python: "3.15"
+            experimental: true
 
     env:
       OS: ${{ matrix.os }}
       PYTHON: ${{ matrix.python }}
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: "0" # 0=all, needed for setuptools-scm to resolve version tags
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v4
-        name: Setup Python
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.9.x"
+          # Disabled because setup-uv keys its cache on the runner default Python
+          # rather than the matrix one, so all jobs collide on one ~100 KB cache.
+          enable-cache: false
+
+      - name: "Set up Python"
+        id: setup-python
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-          cache: "pip"
+          allow-prereleases: true
 
-      - name: Install Tesseract 5
-        if: matrix.tesseract5
+      - name: Install Tesseract from PPA
+        if: matrix.tesseract_ppa == 'ppa'
         run: |
-          sudo add-apt-repository -y ppa:alex-p/tesseract-ocr-devel
+          # add-apt-repository runs apt-get update; Launchpad returns 503 often
+          # enough to cost a leg, so retry like the other package steps.
+          for attempt in 1 2 3; do
+            sudo add-apt-repository -y ppa:alex-p/tesseract-ocr5 && exit 0
+            echo "::warning::add-apt-repository failed (attempt $attempt of 3)"
+            sleep $((attempt * 30))
+          done
+          echo "::error::Tesseract PPA could not be added"
+          exit 1
 
       - name: Install common packages
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            curl \
-            ghostscript \
-            img2pdf \
-            libexempi8 \
-            libffi-dev \
-            libsm6 libxext6 libxrender-dev \
-            pngquant \
-            poppler-utils \
-            tesseract-ocr \
-            tesseract-ocr-deu \
-            tesseract-ocr-eng \
-            tesseract-ocr-osd \
-            unpaper \
-            zlib1g
-
-      - name: Install Ubuntu packages for PyPy
-        if: startsWith(matrix.python, 'pypy')
-        run: |
-          sudo apt-get install -y --no-install-recommends \
-            libxml2-dev \
-            libxslt1-dev \
-            pypy3-dev
+          # Launchpad's PPA mirror and the Ubuntu archive both have spells of
+          # 503s lasting a minute or more, longer than apt's own retries cover.
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 update &&
+              sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+                curl \
+                fonts-noto-core \
+                fonts-noto-cjk \
+                ghostscript \
+                jbig2dec \
+                img2pdf \
+                libexempi8 \
+                libffi-dev \
+                libsm6 libxext6 libxrender-dev \
+                pngquant \
+                poppler-utils \
+                tesseract-ocr \
+                tesseract-ocr-deu \
+                tesseract-ocr-eng \
+                tesseract-ocr-osd \
+                unpaper \
+                zlib1g; then
+              exit 0
+            fi
+            echo "::warning::apt-get failed (attempt $attempt of 3)"
+            sleep $((attempt * 30))
+          done
+          echo "::error::System packages could not be installed"
+          exit 1
 
       - name: Install Python packages
+        # Pin uv to the interpreter from setup-python; otherwise uv may skip a
+        # prerelease Python in favour of a stable one already on the runner.
         run: |
-          python -m pip install --upgrade pip wheel
-          python -m pip install --prefer-binary .[test]
+          uv sync --group test --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Report versions
         run: |
+          uv run --no-dev python --version
           tesseract --version
           gs --version
           pngquant --version
           unpaper --version
-          img2pdf --version
+          uv run --no-dev img2pdf --version
 
       - name: Test
+        env:
+          # The PPA cell runs the same tesseract line that generated
+          # tests/cache; hold it to strict cache-version agreement.
+          OCRMYPDF_TEST_CACHE_STRICT: ${{ matrix.tesseract_ppa == 'ppa' && '1' || '' }}
+        timeout-minutes: 30
         run: |
-          python -m pytest --cov-report xml --cov=ocrmypdf --cov=tests/ -n0 tests/
+          uv run --no-dev pytest --cov-report xml --cov --durations=25 ${{ (github.event_name == 'schedule' || matrix.runslow == 'runslow') && '--runslow' || '' }} tests/
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v7
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
           files: ./coverage.xml
           env_vars: OS,PYTHON
 
   test_macos:
     name: Test macOS
+    needs: lint
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       matrix:
         os: [macos-latest]
-        python: ["3.10", "3.11", "3.12"]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        include:
+          - python: "3.15"
+            experimental: true
 
     env:
       OS: ${{ matrix.os }}
       PYTHON: ${{ matrix.python }}
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: "0" # 0=all, needed for setuptools-scm to resolve version tags
+      - uses: actions/checkout@v7
 
       - name: Install Homebrew deps
-        continue-on-error: true
         run: |
-          brew update
-          brew install \
-            exempi \
-            ghostscript \
-            jbig2enc \
-            openjpeg \
-            openssl \
-            pngquant \
-            tesseract
+          # Fetching taps times out often enough to cost a macOS leg, so retry
+          # instead of pressing on: continue-on-error used to hide the failure
+          # until a later step died with "tesseract: command not found".
+          # A failed update is survivable on its own; a failed install is not.
+          for attempt in 1 2 3; do
+            brew update ||
+              echo "::warning::brew update failed (attempt $attempt), using taps as-is"
+            if brew install \
+                exempi \
+                ghostscript \
+                jbig2enc \
+                openjpeg \
+                pngquant \
+                poppler \
+                tesseract \
+                verapdf; then
+              exit 0
+            fi
+            echo "::warning::brew install failed (attempt $attempt of 3)"
+            sleep $((attempt * 15))
+          done
+          echo "::error::Homebrew dependencies could not be installed"
+          exit 1
 
-      - uses: actions/setup-python@v4
-        name: Setup Python
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.9.x"
+          # Disabled because setup-uv keys its cache on the runner default Python
+          # rather than the matrix one, so all jobs collide on one ~100 KB cache.
+          enable-cache: false
+
+      - name: "Set up Python"
+        id: setup-python
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-          cache: "pip"
+          allow-prereleases: true
 
       - name: Install Python packages
+        # Pin uv to the interpreter from setup-python; otherwise uv may skip a
+        # prerelease Python in favour of a stable one already on the runner.
         run: |
-          python -m pip install --upgrade pip wheel
-          python -m pip install --prefer-binary .[test]
+          uv sync --group test --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Report versions
         run: |
+          uv run --no-dev python --version
           tesseract --version
           gs --version
           pngquant --version
-          img2pdf --version
+          uv run --no-dev img2pdf --version
 
       - name: Test
+        timeout-minutes: 30
         run: |
-          python -m pytest --cov-report xml --cov=ocrmypdf --cov=tests/ -n0 tests/
+          uv run --no-dev pytest --cov-report xml --cov --durations=25 ${{ github.event_name == 'schedule' && '--runslow' || '' }} tests/
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v7
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
           files: ./coverage.xml
           env_vars: OS,PYTHON
 
   test_windows:
     name: Test Windows
+    needs: lint
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental || false }}
+    # pwsh is the Windows default already; saying so lets actionlint, which
+    # cannot see through matrix.os, stop shellchecking these scripts as bash.
+    defaults:
+      run:
+        shell: pwsh
     strategy:
       matrix:
         os: [windows-latest]
-        python: ["3.10", "3.11", "3.12"]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        include:
+          - python: "3.15"
+            experimental: true
 
     env:
       OS: ${{ matrix.os }}
       PYTHON: ${{ matrix.python }}
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: "0" # 0=all, needed for setuptools-scm to resolve version tags
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v4
-        name: Setup Python
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.9.x"
+          # Disabled because setup-uv keys its cache on the runner default Python
+          # rather than the matrix one, so all jobs collide on one ~100 KB cache.
+          enable-cache: false
+
+      - name: "Set up Python"
+        id: setup-python
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-          cache: "pip"
+          allow-prereleases: true
 
       - name: Install system packages
         run: |
-          choco install --yes --no-progress --pre tesseract
-          choco install --yes --no-progress --ignore-checksums ghostscript
+          # The Chocolatey community feed times out (504) now and then; retry
+          # each install, and check the exit code, which pwsh does not do itself.
+          function Install-Choco {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              choco install --yes --no-progress @args
+              if ($LASTEXITCODE -eq 0) { return }
+              Write-Output "::warning::choco install $args failed (attempt $attempt of 3)"
+              Start-Sleep -Seconds (30 * $attempt)
+            }
+            throw "choco install $args failed"
+          }
+          Install-Choco tesseract
+          Install-Choco --ignore-checksums ghostscript --version 9.56.1
+          # Chocolatey's poppler package holds only source code, and the runner's
+          # own pdftotext is xpdf's, which tests cannot use. Fetch a poppler build.
+          $zip = "$env:RUNNER_TEMP\poppler.zip"
+          Invoke-WebRequest -Uri https://github.com/oschwartz10612/poppler-windows/releases/download/v26.09.0-0/Release-26.09.0-0.zip -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '7a6f256a0ddf7536182246a5733331bf4677cbcc34f4663774947ad34556c8d0') { throw "poppler download checksum mismatch" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\poppler"
+          $pdftotext = Get-ChildItem "$env:RUNNER_TEMP\poppler" -Recurse -Filter pdftotext.exe | Select-Object -First 1
+          if (-not $pdftotext) { throw "poppler's pdftotext.exe not found" }
+          $pdftotext.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Show which pdftotext tests will use
+        run: |
+          Get-Command pdftotext -All | Format-Table -AutoSize Source
+          pdftotext -v 2>&1
 
       - name: Install Python packages
+        # Pin uv to the interpreter from setup-python; otherwise uv may skip a
+        # prerelease Python in favour of a stable one already on the runner.
         run: |
-          python -m pip install --upgrade pip wheel
-          python -m pip install --prefer-binary .[test]
+          uv sync --group test --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Test
+        timeout-minutes: 30
         run: |
-          python -m pytest --cov-report xml --cov=ocrmypdf --cov=tests/ -n0 tests/
+          uv run --no-dev pytest --cov-report xml --cov --durations=25 ${{ github.event_name == 'schedule' && '--runslow' || '' }} tests/
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v7
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
           files: ./coverage.xml
           env_vars: OS,PYTHON
@@ -210,69 +341,76 @@ jobs:
     name: Build sdist and wheels
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: "0" # 0=all, needed for setuptools-scm to resolve version tags
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v4
-        name: Setup Python
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.10"
-          cache: "pip"
+          version: "0.9.x"
+          # Disabled because setup-uv keys its cache on the runner default Python
+          # rather than the matrix one, so all jobs collide on one ~100 KB cache.
+          enable-cache: false
 
       - name: Make wheels and sdist
         run: |
-          python -m pip install --upgrade pip wheel build
-          python -m build --sdist --wheel
+          # Hatchling normalizes sdist mtimes to a fixed 2020-02-02 date when
+          # SOURCE_DATE_EPOCH is unset, which makes release tarballs look
+          # frozen in time (#1789). Pin it to the commit timestamp so the
+          # tarball dates track the release and rebuilds are byte-identical.
+          export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+          uv build --sdist --wheel
 
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@v7
         with:
+          name: artifact
           path: |
             ./dist/*.whl
             ./dist/*.tar.gz
 
-  upload_pypi:
-    name: Deploy artifacts to PyPI
+  stage_release:
+    name: Stage release artifacts
     needs: [wheel_sdist_linux, test_linux, test_macos, test_windows]
     runs-on: ubuntu-latest
-    environment: release
+    if: github.ref == 'refs/heads/main'
     permissions:
-      id-token: write  # mandatory for PyPI publishing
-    if: github.event_name == 'push' && startsWith(github.event.ref, 'refs/tags/v')
-    steps:
-      - uses: actions/download-artifact@v3
-        with:
-          name: artifact
-          path: dist
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-
-  create_release:
-    name: Create GitHub release
-    needs: [wheel_sdist_linux, test_linux, test_macos, test_windows]
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.event.ref, 'refs/tags/v')
-    permissions:
-      # Required to create a release
       contents: write
     steps:
-      - uses: actions/download-artifact@v3
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
         with:
           name: artifact
           path: dist
 
-      - name: Create Release
-        id: create-release
-        uses: shogo82148/actions-create-release@v1
+      - name: Read version from source
+        id: version
+        run: |
+          VERSION=$(python3 -c "exec(open('src/ocrmypdf/_version.py').read()); print(__version__)")
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
 
-      - name: Upload Assets
-        uses: shogo82148/actions-upload-release-asset@v1
-        with:
-          upload_url: ${{ steps.create-release.outputs.upload_url }}
-          asset_path: |
-            ./dist/*.whl
-            ./dist/*.tar.gz
+      - name: Create or update draft release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.version.outputs.version }}"
+
+          # If release.yml already published this version, _version.py may
+          # still reflect it until the next version bump commit. Don't
+          # re-draft an already-published release on later pushes to main.
+          if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" == "false" ]]; then
+            echo "Release $TAG is already published; skipping."
+            exit 0
+          fi
+
+          # Delete existing draft release if it exists (ignore errors)
+          gh release delete "$TAG" --yes 2>/dev/null || true
+
+          # Create new draft release with all artifacts
+          gh release create "$TAG" \
+            --draft \
+            --title "$TAG" \
+            --notes "Draft release - will be updated when tag is pushed" \
+            dist/*
 
   docker_ubuntu:
     name: Build Ubuntu-based Docker image
@@ -293,22 +431,20 @@ jobs:
       - name: Set image name
         run: echo "DOCKER_IMAGE_NAME=ocrmypdf" >> $GITHUB_ENV
 
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: "0" # 0=all, needed for setuptools-scm to resolve version tags
+      - uses: actions/checkout@v7
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: jbarlow83
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         id: buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Print image tag
         run: echo "Building image ${DOCKER_REPOSITORY}/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_TAG}"
@@ -341,22 +477,17 @@ jobs:
       - name: Set image name
         run: echo "DOCKER_IMAGE_NAME=ocrmypdf-alpine" >> $GITHUB_ENV
 
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: "0" # 0=all, needed for setuptools-scm to resolve version tags
+      - uses: actions/checkout@v7
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: jbarlow83
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
       - name: Set up Docker Buildx
         id: buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Print image tag
         run: echo "Building image ${DOCKER_REPOSITORY}/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_TAG}"
@@ -365,6 +496,34 @@ jobs:
         run: |
           docker buildx build \
             --push \
-            --platform linux/amd64  \
+            --platform linux/amd64,linux/arm64  \
             --tag "${DOCKER_REPOSITORY}/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_TAG}" \
             --file .docker/Dockerfile.alpine .
+
+  snap_edge:
+    name: Build snap (publish to edge from main)
+    needs: [test_linux, test_macos, test_windows]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # snap version is derived from git describe
+
+      - uses: canonical/setup-lxd@v1
+        with:
+          channel: latest/stable
+
+      - name: Build snap
+        run: |
+          sudo snap install snapcraft --classic
+          snapcraft pack --output ocrmypdf.snap
+
+      - name: Smoke test snap
+        run: .github/scripts/smoke-test-snap.sh
+
+      - name: Publish snap to edge
+        if: github.ref == 'refs/heads/main'
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: snapcraft upload --release=edge ocrmypdf.snap

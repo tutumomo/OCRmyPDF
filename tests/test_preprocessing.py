@@ -9,12 +9,18 @@ import pytest
 from PIL import Image
 
 from ocrmypdf._exec import ghostscript, tesseract
+from ocrmypdf.exceptions import ExitCode
 from ocrmypdf.helpers import Resolution
 from ocrmypdf.pdfinfo import PdfInfo
+from ocrmypdf.pluginspec import GhostscriptRasterDevice
 
-from .conftest import check_ocrmypdf, have_unpaper
-
-RENDERERS = ['hocr', 'sandwich']
+from .conftest import (
+    RENDERERS,
+    check_ocrmypdf,
+    first_page_dimensions,
+    have_unpaper,
+    run_ocrmypdf,
+)
 
 
 def test_deskew(resources, outdir):
@@ -27,7 +33,7 @@ def test_deskew(resources, outdir):
     ghostscript.rasterize_pdf(
         deskewed_pdf,
         deskewed_png,
-        raster_device='pngmono',
+        raster_device=GhostscriptRasterDevice.PNGMONO,
         raster_dpi=Resolution(150, 150),
         pageno=1,
     )
@@ -64,7 +70,7 @@ def test_remove_background(resources, outdir):
     ghostscript.rasterize_pdf(
         output_pdf,
         output_png,
-        raster_device='png16m',
+        raster_device=GhostscriptRasterDevice.PNG16M,
         raster_dpi=Resolution(100, 100),
         pageno=1,
     )
@@ -78,7 +84,7 @@ def test_remove_background(resources, outdir):
 @pytest.mark.parametrize(
     "pdf", ['palette.pdf', 'cmyk.pdf', 'ccitt.pdf', 'jbig2.pdf', 'lichtenstein.pdf']
 )
-@pytest.mark.parametrize("renderer", ['sandwich', 'hocr'])
+@pytest.mark.parametrize("renderer", ['sandwich', 'fpdf2'])
 @pytest.mark.parametrize("output_type", ['pdf', 'pdfa'])
 def test_exotic_image(pdf, renderer, output_type, resources, outdir):
     outfile = outdir / f'test_{pdf}_{renderer}.pdf'
@@ -107,7 +113,7 @@ def test_non_square_resolution(renderer, resources, outpdf):
     in_pageinfo = PdfInfo(resources / 'aspect.pdf')
     assert in_pageinfo[0].dpi.x != in_pageinfo[0].dpi.y
 
-    check_ocrmypdf(
+    proc = run_ocrmypdf(
         resources / 'aspect.pdf',
         outpdf,
         '--pdf-renderer',
@@ -115,6 +121,10 @@ def test_non_square_resolution(renderer, resources, outpdf):
         '--plugin',
         'tests/plugins/tesseract_cache.py',
     )
+    # PDF/A conversion can fail for this file if Ghostscript >= 10.3, so don't test
+    # exit code in that case
+    if proc.returncode != ExitCode.pdfa_conversion_failed:
+        proc.check_returncode()
 
     out_pageinfo = PdfInfo(outpdf)
 
@@ -156,3 +166,83 @@ def test_convert_to_square_resolution(renderer, resources, outpdf):
     out_im_h = out_p0.images[0].height / out_p0.images[0].dpi.y
     assert isclose(out_p0.width_inches, out_im_w)
     assert isclose(out_p0.height_inches, out_im_h)
+
+
+@pytest.mark.parametrize('renderer', RENDERERS)
+def test_oversample(renderer, resources, outpdf):
+    oversampled_pdf = check_ocrmypdf(
+        resources / 'skew.pdf',
+        outpdf,
+        '--oversample',
+        '350',
+        '-f',
+        '--pdf-renderer',
+        renderer,
+        '--plugin',
+        'tests/plugins/tesseract_cache.py',
+    )
+
+    pdfinfo = PdfInfo(oversampled_pdf)
+
+    print(pdfinfo[0].dpi.x)
+    assert abs(pdfinfo[0].dpi.x - 350) < 1
+
+
+def test_very_high_dpi(resources, outpdf):
+    """Checks for a Decimal quantize error with high DPI, etc."""
+    check_ocrmypdf(
+        resources / '2400dpi.pdf',
+        outpdf,
+        '--plugin',
+        'tests/plugins/tesseract_cache.py',
+    )
+    pdfinfo = PdfInfo(outpdf)
+
+    image = pdfinfo[0].images[0]
+    assert isclose(image.dpi.x, image.dpi.y)
+    assert isclose(image.dpi.x, 2400)
+
+
+@pytest.mark.parametrize('renderer', RENDERERS)
+def test_pagesize_consistency(renderer, resources, outpdf):
+    infile = resources / '3small.pdf'
+
+    before_dims = first_page_dimensions(infile)
+
+    check_ocrmypdf(
+        infile,
+        outpdf,
+        '--pdf-renderer',
+        renderer,
+        '--clean' if have_unpaper() else None,
+        '--deskew',
+        # '--remove-background',
+        '--clean-final' if have_unpaper() else None,
+        '-k',
+        '--pages',
+        '1',
+    )
+
+    after_dims = first_page_dimensions(outpdf)
+
+    assert isclose(before_dims[0], after_dims[0], rel_tol=1e-4)
+    assert isclose(before_dims[1], after_dims[1], rel_tol=1e-4)
+
+
+@pytest.mark.parametrize(
+    'preproc',
+    [
+        '--deskew',
+        pytest.param(
+            '--clean-final',
+            marks=pytest.mark.skipif(not have_unpaper(), reason="requires unpaper"),
+        ),
+    ],
+)
+def test_vector_only_page_preprocessing_keeps_page(preproc, resources, outpdf):
+    check_ocrmypdf(resources / 'vector.pdf', outpdf, preproc, '--output-type', 'pdf')
+
+    page = PdfInfo(outpdf)[0]
+    assert not page.images, "vector-only page was replaced by a raster image"
+    assert page.has_vector
+    assert page.has_text, "vector-only page was not OCRed"
